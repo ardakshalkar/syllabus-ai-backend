@@ -165,6 +165,7 @@ async def checked_syllabi(
         .where(
             Syllabus.semester == semester,
             Syllabus.drive_missing_at.is_(None),
+            Syllabus.excluded_at.is_(None),
             AssessmentRun.status == RunStatus.completed,
         )
     )

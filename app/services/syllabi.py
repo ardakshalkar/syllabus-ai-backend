@@ -178,6 +178,8 @@ class SyllabusFilters:
     # Syllabi whose file left Google Drive are hidden unless asked for.
     include_missing: bool = False
     folder_id: uuid.UUID | None = None
+    # Syllabi an administrator left out are hidden unless asked for.
+    include_excluded: bool = False
 
 
 def syllabus_rows_query(principal: Principal) -> sa.Select:
@@ -251,6 +253,8 @@ def apply_filters(query: sa.Select, f: SyllabusFilters, principal: Principal) ->
         query = query.where(Syllabus.folder_id == f.folder_id)
     if not f.include_missing:
         query = query.where(Syllabus.drive_missing_at.is_(None))
+    if not f.include_excluded:
+        query = query.where(Syllabus.excluded_at.is_(None))
     return query
 
 
@@ -282,6 +286,8 @@ def row_to_dict(row: sa.Row) -> dict:
         "drive_link": drive_link(row.current_drive_file_id),
         "in_drive": row.current_source == VersionSource.drive,
         "drive_missing": s.drive_missing_at is not None,
+        "excluded": s.excluded_at is not None,
+        "exclusion_reason": s.exclusion_reason,
         "last_checked_version": row.last_checked_version,
         # The file changed in Drive after its last completed check: the current version is not checked yet.
         "drive_changed": row.current_source == VersionSource.drive

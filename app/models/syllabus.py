@@ -31,10 +31,17 @@ class Syllabus(UUIDPk, CreatedAt, Base):
     # The lecturers a Drive syllabus names in its own lecturer row: {"names": [...], "emails": [...]}
     # (app.ai.authors), and how they were matched to an account (services/syllabus_authors.py): "email", "name",
     # "ambiguous", "unmatched" or "manual" (an administrator chose; never changed by a new match). None: not read yet.
-    authors: Mapped[dict | None] = mapped_column(JSONB)  # jsonb, not json: a DISTINCT over syllabi compares it
+    authors: Mapped[dict | None] = mapped_column(
+        JSONB
+    )  # jsonb, not json: a DISTINCT over syllabi compares it
     author_match: Mapped[str | None] = mapped_column(sa.String(20), index=True)
     # Set when the syllabus's file is no longer in its School's Drive folder; its results are kept.
     drive_missing_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Set when a School's administrator leaves the syllabus out of the system (for a syllabus however it arrived):
+    # it is hidden from lists, checks, analysis and reports, and kept with its results so it can be put back.
+    excluded_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    excluded_by: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("users.id"))
+    exclusion_reason: Mapped[str | None] = mapped_column(sa.Text)
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now()
     )

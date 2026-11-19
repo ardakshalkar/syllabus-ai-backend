@@ -682,6 +682,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     waiting = sa.and_(
         Syllabus.ai_status.not_in([AiStatus.checked, AiStatus.needs_revision, AiStatus.processing]),
         Syllabus.drive_missing_at.is_(None),
+        Syllabus.excluded_at.is_(None),
     )
     results = {
         school_id: (findings, unreadable, remaining, critical)

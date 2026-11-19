@@ -140,3 +140,30 @@ async def test_a_match_by_name_alone_gives_no_access_until_confirmed(ref, client
     assert (await author.get(f"/syllabi/{syllabus['id']}")).status_code == 404
     await _author_of(ref, "karimova", "manual")  # an administrator confirmed it
     assert (await author.get(f"/syllabi/{syllabus['id']}")).status_code == 200
+
+
+async def test_a_school_administrator_leaves_a_syllabus_out_and_puts_it_back(ref, client_for):
+    lead = client_for(ref["users"]["shalkar"])
+    admin = client_for(ref["users"]["admin.digital"])
+    syllabus = await create_syllabus(lead, ref["courses"]["ai"].id)
+    uploaded = await upload(
+        lead, syllabus["id"], sample_syllabus("Artificial Intelligence", with_issues=False)
+    )
+    url = f"/syllabi/{syllabus['id']}/exclusion"
+
+    assert (await lead.put(url, json={"excluded": True})).status_code == 403  # only the School's managers
+    left = await admin.put(url, json={"excluded": True, "reason": "Not for this semester"})
+    assert left.status_code == 200 and left.json()["excluded"] and left.json()["exclusion_reason"]
+
+    ids = lambda page: {s["id"] for s in page.json()["items"]}  # noqa: E731
+    assert syllabus["id"] not in ids(await admin.get("/syllabi", params={"semester": syllabus["semester"]}))
+    both = await admin.get("/syllabi", params={"semester": syllabus["semester"], "include_excluded": True})
+    assert syllabus["id"] in ids(both)
+
+    assert (await lead.post(f"/versions/{uploaded['version']['id']}/runs")).status_code == 409
+    again = await lead.post(f"/syllabi/{syllabus['id']}/versions", files={"file": ("s.docx", b"x", "a/b")})
+    assert again.status_code == 409
+
+    back = await admin.put(url, json={"excluded": False})
+    assert back.status_code == 200 and not back.json()["excluded"]
+    assert syllabus["id"] in ids(await admin.get("/syllabi", params={"semester": syllabus["semester"]}))
