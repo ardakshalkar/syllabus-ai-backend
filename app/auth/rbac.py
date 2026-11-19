@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.enums import Role
-from app.models import Course, Program, Syllabus, User, course_instructors
+from app.enums import IntakeMode, Role
+from app.models import Course, Program, School, Syllabus, User, course_instructors
 
 
 @dataclass
@@ -66,11 +66,22 @@ def ensure_manages_school(principal: Principal, school_id: uuid.UUID | None) -> 
         )
 
 
+# A Drive syllabus's author, found in the file (services/syllabus_authors.py), reaches it when matched by their
+# address, or when an administrator chose them. A match by name alone waits for an administrator to confirm it.
+AUTHOR_LINKS = ("email", "manual")
+
+
+def is_matched_author(principal: Principal, syllabus: Syllabus) -> bool:
+    return syllabus.professor_id == principal.id and syllabus.author_match in AUTHOR_LINKS
+
+
 def syllabus_filter(principal: Principal) -> sa.ColumnElement[bool]:
     """WHERE clause limiting a query that joins Syllabus → Course → Program to what the principal may see."""
     if principal.university_wide:
         return sa.true()
-    clauses: list[sa.ColumnElement[bool]] = []
+    clauses: list[sa.ColumnElement[bool]] = [
+        sa.and_(Syllabus.professor_id == principal.id, Syllabus.author_match.in_(AUTHOR_LINKS))
+    ]
     if principal.school_ids:
         clauses.append(Program.school_id.in_(principal.school_ids))
     if principal.program_ids:
@@ -106,16 +117,36 @@ async def ensure_can_view(session: AsyncSession, principal: Principal, syllabus:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Syllabus not found")
 
 
-async def ensure_can_check(session: AsyncSession, principal: Principal, course_id: uuid.UUID) -> Course:
-    """Who may start an AI check of a course's syllabus: its lead, and whoever manages its School."""
+async def ensure_can_check(
+    session: AsyncSession, principal: Principal, course_id: uuid.UUID, syllabus: Syllabus | None = None
+) -> Course:
+    """Who may start an AI check of a course's syllabus: its lead, its matched author, and whoever manages
+    its School."""
     course, program = await course_context(session, course_id)
-    if course.lead_id != principal.id and not manages_school(principal, program.school_id):
+    author = syllabus is not None and is_matched_author(principal, syllabus)
+    if course.lead_id != principal.id and not author and not manages_school(principal, program.school_id):
         raise forbidden("Only the course leader or the School's administrators can run a check")
     return course
 
 
+INTAKE_REFUSED = {
+    IntakeMode.upload: "This School collects its syllabi from Google Drive, so they are not uploaded here: "
+    "put the file in the School's Drive folder.",
+    IntakeMode.drive: "This School's professors upload their own syllabi, so Google Drive folders are not used.",
+}
+
+
+async def ensure_intake(session: AsyncSession, school_id: uuid.UUID, mode: IntakeMode) -> None:
+    """A School takes syllabi one way at a time (School.intake_mode); the other way is refused with 409.
+    `mode` is the way this request needs."""
+    current = await session.scalar(sa.select(School.intake_mode).where(School.id == school_id))
+    if current != mode.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, INTAKE_REFUSED[mode])
+
+
 async def ensure_course_lead(session: AsyncSession, principal: Principal, course_id: uuid.UUID) -> Course:
-    course, _ = await course_context(session, course_id)
+    course, program = await course_context(session, course_id)
     if course.lead_id != principal.id:
         raise forbidden("Only the course leader can submit documents or run private checks for this course")
+    await ensure_intake(session, program.school_id, IntakeMode.upload)
     return course

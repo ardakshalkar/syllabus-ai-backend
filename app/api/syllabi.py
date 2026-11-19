@@ -8,7 +8,13 @@ from fastapi.responses import FileResponse, Response
 
 from app.ai.extraction import ExtractionError
 from app.api.common import run_out, version_out
-from app.auth.rbac import ensure_can_check, ensure_can_view, ensure_course_lead, manages_school
+from app.auth.rbac import (
+    ensure_can_check,
+    ensure_can_view,
+    ensure_course_lead,
+    is_matched_author,
+    manages_school,
+)
 from app.deps import CurrentUser, DbSession
 from app.enums import AiStatus, ApprovalStage, RunStatus, Severity, Trigger, VersionSource, severity
 from app.models import AssessmentRun, SyllabusVersion, UploadFolder
@@ -48,7 +54,9 @@ async def list_syllabi(
     q: str | None = None,
     mine: bool = Query(False, description="Only courses the current user leads"),
     discipline: str | None = Query(None, description="Drive discipline folder"),
-    folder_id: uuid.UUID | None = Query(None, description="Only syllabi that arrived through this School folder"),
+    folder_id: uuid.UUID | None = Query(
+        None, description="Only syllabi that arrived through this School folder"
+    ),
     include_missing: bool = Query(False, description="Also syllabi whose file left Google Drive"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -98,6 +106,7 @@ async def get_syllabus(syllabus_id: uuid.UUID, principal: CurrentUser, session: 
         **detail,
         "is_course_lead": detail["course_lead_id"] == principal.id,
         "can_check": detail["course_lead_id"] == principal.id
+        or is_matched_author(principal, syllabus)
         or manages_school(principal, detail["school_id"]),
         "available_transitions": await approval.available_transitions(session, principal, syllabus),
         "latest_run_id": latest.id if latest else None,
@@ -228,7 +237,7 @@ async def recheck(version_id: uuid.UUID, principal: CurrentUser, session: DbSess
     version = await syllabi.get_version(session, version_id)
     syllabus = await syllabi.get_syllabus(session, version.syllabus_id)
     await ensure_can_view(session, principal, syllabus)
-    await ensure_can_check(session, principal, syllabus.course_id)
+    await ensure_can_check(session, principal, syllabus.course_id, syllabus)
     run = await checks.create_run(session, version, trigger=Trigger.professor_manual, user_id=principal.id)
     await session.commit()
     await dispatch.check_run(run.id)

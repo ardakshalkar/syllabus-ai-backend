@@ -98,6 +98,14 @@ class VersionSource(StrEnum):
     drive = "drive"
 
 
+class IntakeMode(StrEnum):
+    """How a School's syllabi reach the system, one way at a time: its administrators collect them from Google
+    Drive folders, or its professors upload them themselves (and create their courses as they do)."""
+
+    drive = "drive"
+    upload = "upload"
+
+
 class SessionScope(StrEnum):
     university = "university"
     school = "school"

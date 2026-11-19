@@ -472,7 +472,12 @@ async def sync_folder(folder_id: uuid.UUID, *, reuse_listing_s: float = 0) -> Sy
         report = SyncReport(str(folder.id), school.name, folder.semester, folder.drive_folder_id)
         root = folder.drive_folder_id
         excluded = list(folder.excluded_drive_ids or [])
-    if not root:
+        intake = school.intake_mode
+    if intake != "drive":  # this School's professors upload their own syllabi: its folders are not read
+        report.error = (
+            "This School's professors upload their own syllabi, so Google Drive folders are not used."
+        )
+    elif not root:
         report.error = "No Google Drive folder is set for this School and semester"
     elif program_id is None:
         report.error = "This School has no Program (run `python -m app.cli setup-schools`)"

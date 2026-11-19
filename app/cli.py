@@ -328,6 +328,16 @@ async def _import_programs(codes: list[str], dry_run: bool) -> None:
         raise SystemExit(1)
 
 
+async def _link_authors(dry_run: bool) -> None:
+    """Match every Drive syllabus to its professor's account from the lecturer row of its stored text."""
+    from app.services import syllabus_authors
+
+    counts = await syllabus_authors.link_all(dry_run)
+    print(("dry run, nothing saved: " if dry_run else "") + f"{sum(counts.values())} Drive syllabi")
+    for status, n in counts.most_common():
+        print(f"  {status}: {n}")
+
+
 async def _main(args: argparse.Namespace) -> None:
     await init_mongo()
     try:
@@ -357,6 +367,8 @@ async def _main(args: argparse.Namespace) -> None:
             await _add_test_users(args.instructor, _read_password(args.password), args.allow_prod)
         elif args.command == "import-programs":
             await _import_programs(args.code, args.dry_run)
+        elif args.command == "link-authors":
+            await _link_authors(args.dry_run)
         elif args.command == "drive-check":
             if not await _drive_check(args.folder, args.write):
                 raise SystemExit(1)
@@ -489,6 +501,11 @@ def main() -> None:
         "--code", action="append", default=[], metavar="CODE", help="only this program, e.g. 6B04103 (repeat)"
     )
     programs.add_argument("--dry-run", action="store_true", help="read and report, change nothing")
+    authors = sub.add_parser(
+        "link-authors",
+        help="match each Drive syllabus to its professor's account from the lecturer row of its stored text",
+    )
+    authors.add_argument("--dry-run", action="store_true", help="count each outcome, change nothing")
     check = sub.add_parser(
         "drive-check", help="check the Google Drive credentials and folders (GOOGLE_DRIVE_SETUP.md)"
     )

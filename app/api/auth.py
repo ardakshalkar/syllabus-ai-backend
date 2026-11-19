@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field
 from app.auth import google, passwords
 from app.config import get_settings
 from app.deps import DbSession
+from app.enums import Role
 from app.models import User
+from app.services import syllabus_authors, users
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -62,6 +64,11 @@ async def _user_for(session, account: google.GoogleAccount) -> User | None:
             return None
         if user is not None:
             user.external_id = account.sub
+    if user is None and await syllabus_authors.waiting_for(session, account.email):
+        # A professor a Drive syllabus names by their address, signing in for the first time: the Workspace
+        # account is already verified to be of this domain, so they get an account to reach their syllabus.
+        user, _ = await users.add_user(session, account.email, Role.professor, name=account.name)
+        user.external_id = account.sub
     if user is not None and account.name and user.name == user.email:
         user.name = account.name
     return user

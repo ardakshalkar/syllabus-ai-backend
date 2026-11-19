@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.enums import AiStatus, ApprovalStage, ResultStatus, RunStatus, Trigger, VersionSource
@@ -27,6 +28,11 @@ class Syllabus(UUIDPk, CreatedAt, Base):
     critical_issues: Mapped[int | None]
     major_issues: Mapped[int | None]
     folder_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("upload_folders.id"))
+    # The lecturers a Drive syllabus names in its own lecturer row: {"names": [...], "emails": [...]}
+    # (app.ai.authors), and how they were matched to an account (services/syllabus_authors.py): "email", "name",
+    # "ambiguous", "unmatched" or "manual" (an administrator chose; never changed by a new match). None: not read yet.
+    authors: Mapped[dict | None] = mapped_column(JSONB)  # jsonb, not json: a DISTINCT over syllabi compares it
+    author_match: Mapped[str | None] = mapped_column(sa.String(20), index=True)
     # Set when the syllabus's file is no longer in its School's Drive folder; its results are kept.
     drive_missing_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(
