@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from app.auth.rbac import Principal, forbidden, manages_school
 from app.deps import CurrentUser, DbSession
 from app.documents import ExtractedDocument
+from app.enums import Role
 from app.models import (
     Course,
     PlanSource,
@@ -21,9 +22,11 @@ from app.models import (
     StudyPlanCourse,
     StudyPlanEvent,
     Syllabus,
+    SyllabusPlanCourse,
     SyllabusVersion,
     User,
 )
+from app.schemas.plan_coverage import PlanCourseLinkIn, PlanCoverageOut
 from app.schemas.study_plan import (
     CoursePlanMatchesOut,
     ImportReport,
@@ -38,6 +41,7 @@ from app.schemas.study_plan import (
     PlanPatch,
     PlanSummary,
 )
+from app.services import plan_coverage as coverage_service
 from app.services import study_plans as sp
 from app.services.program_import import normalize_code
 
@@ -209,6 +213,67 @@ async def course_plan_matches(course_id: uuid.UUID, principal: CurrentUser, sess
         "header_found": True,
         "declared_program_codes": header.program_codes,
     }
+
+
+# ---------------------------------------------------------------- which plan courses have a syllabus
+
+
+@router.get("/study-plans/coverage", response_model=PlanCoverageOut)
+async def plan_coverage(semester: str, principal: CurrentUser, session: DbSession):
+    """The plan courses of this semester, by School and program, and which of them have a syllabus.
+    The Provost Office, KOK and administrators see every School; a School administrator their School;
+    a Head of Program their programs."""
+    if not (principal.university_wide or principal.has(Role.school_admin, Role.program_head)):
+        raise forbidden(
+            "Only the Provost Office, KOK, a School administrator or a Head of Program can see this"
+        )
+    return await coverage_service.coverage(session, principal, semester)
+
+
+async def _syllabus_school(session, syllabus_id: uuid.UUID) -> uuid.UUID | None:
+    row = await session.execute(
+        sa.select(Syllabus.id, Program.school_id)
+        .join(Course, Course.id == Syllabus.course_id)
+        .join(Program, Program.id == Course.program_id)
+        .where(Syllabus.id == syllabus_id)
+    )
+    found = row.first()
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Syllabus not found")
+    return found[1]
+
+
+@router.post("/study-plans/coverage/links", status_code=status.HTTP_204_NO_CONTENT)
+async def link_syllabus_to_plan_course(body: PlanCourseLinkIn, principal: CurrentUser, session: DbSession):
+    """Say that a syllabus is this plan course, when neither its header nor its name shows it."""
+    if not manages_school(principal, await _syllabus_school(session, body.syllabus_id)):
+        raise forbidden("Only the Provost Office, KOK, or the syllabus's School administrator can do this")
+    courses = await session.scalars(
+        sa.select(StudyPlanCourse)
+        .join(StudyPlan, StudyPlan.id == StudyPlanCourse.plan_id)
+        .where(StudyPlan.status == PlanStatus.active)
+    )
+    if not any(coverage_service.plan_course_key(c) == body.course_key for c in courses):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No active plan has this course")
+    if await session.get(SyllabusPlanCourse, (body.syllabus_id, body.course_key)) is None:
+        session.add(
+            SyllabusPlanCourse(syllabus_id=body.syllabus_id, course_key=body.course_key, user_id=principal.id)
+        )
+    await session.commit()
+
+
+@router.delete("/study-plans/coverage/links", status_code=status.HTTP_204_NO_CONTENT)
+async def unlink_syllabus_from_plan_course(
+    syllabus_id: uuid.UUID, course_key: str, principal: CurrentUser, session: DbSession
+):
+    if not manages_school(principal, await _syllabus_school(session, syllabus_id)):
+        raise forbidden("Only the Provost Office, KOK, or the syllabus's School administrator can do this")
+    await session.execute(
+        sa.delete(SyllabusPlanCourse).where(
+            SyllabusPlanCourse.syllabus_id == syllabus_id, SyllabusPlanCourse.course_key == course_key
+        )
+    )
+    await session.commit()
 
 
 @router.get("/study-plans/{plan_id}", response_model=PlanOut)

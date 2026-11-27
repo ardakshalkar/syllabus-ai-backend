@@ -15,7 +15,14 @@ from app.models.org import (
 )
 from app.models.rubric import Criterion, Principle, RubricVersion
 from app.models.semester import Semester
-from app.models.study_plan import PlanSource, PlanStatus, StudyPlan, StudyPlanCourse, StudyPlanEvent
+from app.models.study_plan import (
+    PlanSource,
+    PlanStatus,
+    StudyPlan,
+    StudyPlanCourse,
+    StudyPlanEvent,
+    SyllabusPlanCourse,
+)
 from app.models.syllabus import AssessmentRun, CriterionOutcome, Syllabus, SyllabusVersion
 from app.models.workflow import (
     ApprovalEvent,
@@ -34,6 +41,7 @@ __all__ = [
     "StudyPlan",
     "StudyPlanCourse",
     "StudyPlanEvent",
+    "SyllabusPlanCourse",
     "AppSetting",
     "ApprovalEvent",
     "AssessmentRun",
