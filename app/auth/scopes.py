@@ -74,6 +74,9 @@ READ: dict[tuple[str, str], str] = {
     ): "preview_course_programs_csv",  # only checks the rows
     ("GET", "/programs/{program_id}/syllabus-coverage"): "get_program_syllabus_coverage",
     ("GET", "/schools/{school_id}/syllabus-coverage"): "get_school_syllabus_coverage",
+    ("GET", "/course-list"): "get_semester_course_list",
+    ("GET", "/course-list/plan-draft"): "get_course_list_plan_draft",
+    ("POST", "/course-list/csv"): "preview_course_list_file",  # only checks the rows
 }
 
 WRITE: dict[tuple[str, str], str] = {
@@ -99,6 +102,14 @@ WRITE: dict[tuple[str, str], str] = {
     ("POST", "/schools/{school_id}/course-programs"): "set_school_course_programs",
     ("PUT", "/schools/{school_id}/course-programs/csv"): "apply_course_programs_csv",
     ("PUT", "/syllabi/{syllabus_id}/inclusion"): "set_syllabus_inclusion",
+    # The course list of a semester: what the School says it teaches, so a missing syllabus can be counted.
+    ("POST", "/course-list/courses"): "add_semester_course",
+    ("POST", "/course-list/courses/bulk"): "add_semester_courses",
+    ("PATCH", "/course-list/courses/{course_id}"): "update_semester_course",
+    ("DELETE", "/course-list/courses/{course_id}"): "remove_semester_course",
+    ("PUT", "/course-list/courses/{course_id}/syllabi"): "link_syllabus_to_semester_course",
+    ("DELETE", "/course-list/courses/{course_id}/syllabi/{syllabus_id}"): "forget_semester_course_link",
+    ("PUT", "/course-list/csv"): "apply_course_list_file",
     (
         "POST",
         "/versions/{version_id}/external-check",

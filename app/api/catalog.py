@@ -61,7 +61,7 @@ from app.schemas.catalog import (
     SchoolIn,
     SchoolOut,
 )
-from app.services import catalog_edit, drive_admin, drive_catalog
+from app.services import catalog_edit, course_list, drive_admin, drive_catalog
 from app.services.sessions import ensure_can_manage, settle_open_sessions
 from app.storage import drive, drive_config
 from app.storage.drive import GONE_HINT, explain_folder_error, folder_exists, share_hint
@@ -835,6 +835,10 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
         ).all()
     }
 
+    lists = {
+        s.school_id: s
+        for s in (await course_list.build(session, principal, semester, schools=list(schools))).schools
+    }
     rows = []
     for school in schools:
         folders = []
@@ -889,6 +893,20 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 remaining=results.get(school.id, (0, 0, 0, 0))[2],
                 responsible=responsible.get(school.id, []),
                 checking_session_ids=sorted(running.get(school.id, set())),
+                **_list_counts(lists.get(school.id)),
             )
         )
     return rows
+
+
+def _list_counts(school) -> dict:
+    if school is None:
+        return {}
+    return {
+        "expected": school.expected,
+        "missing": school.missing,
+        "not_in_list": len(school.not_in_list),
+        "list_loaded": school.loaded,
+        "list_programs": len(school.programs),
+        "list_programs_loaded": school.programs_loaded,
+    }

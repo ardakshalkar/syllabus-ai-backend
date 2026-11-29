@@ -377,6 +377,15 @@ class CollectionSchoolOut(Schema):
     checking_session_ids: list[uuid.UUID] = Field(
         default_factory=list, description="running sessions that cover this School, to pause from its row"
     )
+    # From the School's course list of the semester (services/course_list.py).
+    expected: int = Field(
+        default=0, description="courses expected: the list, or the syllabi found while there is none"
+    )
+    missing: int = Field(default=0, description="courses of the list with no syllabus")
+    not_in_list: int = Field(default=0, description="syllabi that match no course of their program's list")
+    list_loaded: bool = Field(default=False, description="every program of the School has a list")
+    list_programs: int = 0
+    list_programs_loaded: int = 0
 
 
 class DriveStatusOut(Schema):

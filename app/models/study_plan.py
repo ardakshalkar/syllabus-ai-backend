@@ -72,6 +72,21 @@ class StudyPlanCourse(UUIDPk, Base):
     elective_group: Mapped[str | None] = mapped_column(sa.String(120))
 
 
+class SyllabusPlanCourse(CreatedAt, Base):
+    """A School's word that a syllabus is a study plan course, for when neither its header nor its name says so.
+
+    The course is kept by its key (services/plan_coverage.course_key: its code, or its title when it has none),
+    not by its row, because re-importing a plan replaces the plan's course rows."""
+
+    __tablename__ = "syllabus_plan_courses"
+
+    syllabus_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("syllabi.id", ondelete="CASCADE"), primary_key=True
+    )
+    course_key: Mapped[str] = mapped_column(sa.String(200), primary_key=True, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("users.id", ondelete="SET NULL"))
+
+
 class StudyPlanEvent(UUIDPk, CreatedAt, Base):
     """Who changed a plan and how: one line per change (import, create, edit, activate, archive)."""
 

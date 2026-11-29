@@ -7,6 +7,7 @@ from app.api import (
     approval,
     auth,
     catalog,
+    course_list,
     drive,
     external_checks,
     improve,
@@ -41,5 +42,6 @@ for module in (
     oauth,
     semesters,
     study_plans,
+    course_list,
 ):
     api_router.include_router(module.router)
