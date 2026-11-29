@@ -1,6 +1,7 @@
 from app.models.alignment import CourseProgram, LinkOrigin, LinkSource, OutcomeLink, ProgramBasis
 from app.models.audit import CatalogEvent
 from app.models.base import Base
+from app.models.course_list import SemesterCourse, SemesterCourseLink
 from app.models.oauth import OAuthClient, OAuthGrant
 from app.models.org import (
     Course,
@@ -34,6 +35,8 @@ from app.models.workflow import (
 )
 
 __all__ = [
+    "SemesterCourse",
+    "SemesterCourseLink",
     "OAuthClient",
     "OAuthGrant",
     "PlanSource",

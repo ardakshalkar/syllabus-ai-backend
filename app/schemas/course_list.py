@@ -1,0 +1,161 @@
+"""The course list of a semester (services/course_list.py)."""
+
+import uuid
+from typing import Literal
+
+from pydantic import Field
+
+from app.schemas.common import Schema
+
+
+class ListSyllabus(Schema):
+    id: uuid.UUID
+    name: str  # the course name, as Drive or the upload gave it
+    language: str | None = None
+    # how it is this course: a person linked it, the code or title in its header table, or its Drive course name
+    how: Literal["linked", "code", "title", "name", "found"] = "found"
+    program_ids: list[uuid.UUID] = []  # the real programs its course is linked to
+
+
+class ListCourse(Schema):
+    id: uuid.UUID
+    program_id: uuid.UUID
+    code: str | None
+    title: str
+    names: dict[str, str] = {}
+    credits: float | None
+    retake: bool
+    source: str
+    syllabi: list[ListSyllabus] = []
+
+
+class ListProgram(Schema):
+    program_id: uuid.UUID
+    code: str | None
+    name: str
+    loaded: bool  # the School has put at least one course in its list
+    can_edit: bool
+    courses: list[ListCourse] = []
+    found: list[ListSyllabus] = []  # no list yet: the syllabi of this program stand for it
+    expected: int = 0
+    covered: int = 0
+
+
+class ListSchool(Schema):
+    school_id: uuid.UUID
+    school_name: str
+    can_edit: bool
+    programs: list[ListProgram] = []
+    found: list[ListSyllabus] = []  # syllabi of no known program, while the School has no list
+    not_in_list: list[ListSyllabus] = []  # syllabi of a program with a list that match none of its courses
+    programs_loaded: int = 0
+    expected: int = 0
+    covered: int = 0
+    missing: int = 0
+    loaded: bool = False  # every program shown has a list
+
+
+class CourseListOut(Schema):
+    semester: str
+    schools: list[ListSchool] = []
+    expected: int = 0
+    covered: int = 0
+    missing: int = 0
+
+
+class CourseIn(Schema):
+    semester: str = Field(min_length=1, max_length=40)
+    program_id: uuid.UUID
+    code: str | None = Field(default=None, max_length=60)
+    title: str = Field(min_length=1, max_length=300)
+    names: dict[str, str] | None = None
+    credits: float | None = Field(default=None, ge=0, le=60)
+    retake: bool = False
+
+
+class CoursePatch(Schema):
+    code: str | None = Field(default=None, max_length=60)
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    credits: float | None = Field(default=None, ge=0, le=60)
+    retake: bool | None = None
+
+
+class RowIn(Schema):
+    program_id: uuid.UUID
+    code: str | None = Field(default=None, max_length=60)
+    title: str = Field(min_length=1, max_length=300)
+    names: dict[str, str] | None = None
+    credits: float | None = Field(default=None, ge=0, le=60)
+    retake: bool = False
+
+
+class RowsIn(Schema):
+    """Several courses at once (a draft from a study plan); a course already in the list is updated."""
+
+    semester: str = Field(min_length=1, max_length=40)
+    rows: list[RowIn] = Field(max_length=1000)
+    source: Literal["plan", "web", "mcp", "api"] = "web"
+
+
+class FileIn(Schema):
+    semester: str = Field(min_length=1, max_length=40)
+    school_id: uuid.UUID
+    csv: str = Field(
+        description=(
+            "rows of `program,code,title,credits,retake` separated by commas, semicolons or tabs; the first row "
+            "names the columns. For every program in the file, the file is its whole list: a course not in it is removed"
+        ),
+        max_length=500_000,
+    )
+
+
+class FileRow(Schema):
+    line: int
+    program: str
+    program_id: uuid.UUID | None = None
+    code: str | None = None
+    title: str | None = None
+    credits: float | None = None
+    retake: bool = False
+    action: Literal["add", "update", "same", "error"]
+    error: str | None = None
+
+
+class FileRemoved(Schema):
+    id: uuid.UUID
+    program_id: uuid.UUID
+    code: str | None
+    title: str
+
+
+class FilePreview(Schema):
+    rows: list[FileRow] = []
+    removed: list[FileRemoved] = []
+    added: int = 0
+    updated: int = 0
+    same: int = 0
+    errors: int = 0
+
+
+class LinkIn(Schema):
+    syllabus_id: uuid.UUID
+    linked: bool = True  # false: this syllabus is not this course, whatever its name says
+
+
+class PlanDraftCourse(Schema):
+    code: str | None
+    title: str
+    names: dict[str, str] = {}
+    credits: float | None
+    elective_group: str | None = None
+    intake_year: int
+    year: int
+    in_list: bool = False
+
+
+class PlanDraft(Schema):
+    program_id: uuid.UUID
+    semester: str
+    supported: bool  # False: the semester's name says neither fall nor spring
+    first_year_missing: bool = False
+    courses: list[PlanDraftCourse] = []
