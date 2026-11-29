@@ -118,7 +118,8 @@ class Found:
         )
 
 
-async def _found(session: AsyncSession, semester: str) -> list[Found]:
+async def _found(session: AsyncSession, semester: str, *, headers: bool = True) -> list[Found]:
+    """`headers`: read each syllabus's header table (from Mongo); not needed while the semester has no list."""
     from beanie.operators import In
 
     from app.documents import ExtractedDocument
@@ -163,7 +164,7 @@ async def _found(session: AsyncSession, semester: str) -> list[Found]:
             )
         ).tuples():
             linked[cid].append(pid)
-    versions = [r[7] for r in rows if r[7]]
+    versions = [r[7] for r in rows if r[7]] if headers else []
     docs = (
         await ExtractedDocument.find(In(ExtractedDocument.version_id, versions)).to_list() if versions else []
     )
@@ -197,22 +198,31 @@ def _how(row: SemesterCourse, names: set[str], f: Found) -> str | None:
 
 def _shown_programs(programs: list[Program], with_rows: set[uuid.UUID]) -> list[Program]:
     """A School's real programs (those with a code); its placeholder program only when it has nothing else."""
+    if not any(p.code for p in programs):
+        return sorted(programs, key=lambda p: p.name)
     real = [p for p in programs if p.code or p.id in with_rows]
-    return sorted(real or programs, key=lambda p: (p.code or "", p.name))
+    return sorted(real, key=lambda p: (p.code or "", p.name))
 
 
 async def build(
-    session: AsyncSession, principal: Principal, semester: str, school_id: uuid.UUID | None = None
+    session: AsyncSession,
+    principal: Principal,
+    semester: str,
+    school_id: uuid.UUID | None = None,
+    *,
+    schools: list[School] | None = None,
 ) -> out.CourseListOut:
-    visible = await visible_schools(session, principal)
-    schools_q = sa.select(School).order_by(School.name)
-    if school_id:
-        if visible is not None and school_id not in visible:
-            raise forbidden("You can see the course list of your own School only")
-        schools_q = schools_q.where(School.id == school_id)
-    elif visible is not None:
-        schools_q = schools_q.where(School.id.in_(visible))
-    schools = list(await session.scalars(schools_q))
+    """`schools`: the caller already decided which Schools this person may see (the Collection page)."""
+    if schools is None:
+        visible = await visible_schools(session, principal)
+        schools_q = sa.select(School).order_by(School.name)
+        if school_id:
+            if visible is not None and school_id not in visible:
+                raise forbidden("You can see the course list of your own School only")
+            schools_q = schools_q.where(School.id == school_id)
+        elif visible is not None:
+            schools_q = schools_q.where(School.id.in_(visible))
+        schools = list(await session.scalars(schools_q))
     result = out.CourseListOut(semester=semester)
     if not schools:
         return result
@@ -241,7 +251,7 @@ async def build(
             )
         ).tuples():
             links[(cid, sid)] = linked
-    found = await _found(session, semester)
+    found = await _found(session, semester, headers=bool(rows))
 
     matched: dict[uuid.UUID, list[out.ListSyllabus]] = defaultdict(list)  # row id -> its syllabi
     used: set[uuid.UUID] = set()

@@ -192,3 +192,34 @@ async def test_a_study_plan_offers_a_draft(ref, client_for):
         "/course-list/plan-draft", params={"semester": "Summer 2026", "program_id": str(program_id)}
     )
     assert summer.json()["supported"] is False
+
+
+async def test_the_collection_page_counts_from_the_list(ref, client_for):
+    await create_syllabus(client_for(ref["users"]["shalkar"]), ref["courses"]["ai"].id)
+    provost = client_for(ref["users"]["provost"])
+
+    def digital(rows):
+        return next(r for r in rows if r["school_name"] == "School of Digital Technologies")
+
+    row = digital((await provost.get("/collection", params={"semester": FALL})).json())
+    assert (row["expected"], row["missing"], row["list_loaded"]) == (
+        1,
+        0,
+        False,
+    )  # the found syllabus stands for it
+
+    cs_id = str(ref["programs"]["cs"].id)
+    for title in ("Artificial Intelligence", "Databases"):
+        await provost.post(
+            "/course-list/courses", json={"semester": FALL, "program_id": cs_id, "title": title}
+        )
+    row = digital((await provost.get("/collection", params={"semester": FALL})).json())
+    assert (row["expected"], row["missing"], row["list_programs_loaded"], row["list_programs"]) == (
+        2,
+        1,
+        1,
+        2,
+    )
+    # A professor reads their School's row as before, now with the counts.
+    mine = (await client_for(ref["users"]["shalkar"]).get("/collection", params={"semester": FALL})).json()
+    assert digital(mine)["missing"] == 1
