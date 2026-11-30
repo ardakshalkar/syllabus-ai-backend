@@ -36,6 +36,8 @@ class SyllabusOut(Schema):
     drive_link: str | None = Field(default=None, description="the current version's file in Google Drive")
     in_drive: bool = Field(default=False, description="the current version is read from Google Drive")
     drive_missing: bool = Field(default=False, description="the file is no longer in its Drive folder")
+    excluded: bool = Field(default=False, description="a School administrator left it out of the system")
+    exclusion_reason: str | None = None
     last_checked_version: int | None = None
     external_model: str | None = Field(
         default=None, description="set when its latest check was made by a person's own AI (External AI)"
@@ -49,6 +51,11 @@ class TransitionOption(Schema):
     to_stage: ApprovalStage
     label: str
     comment_required: bool
+
+
+class ExclusionIn(Schema):
+    excluded: bool
+    reason: str | None = Field(default=None, max_length=1000)
 
 
 class SyllabusDetail(SyllabusOut):

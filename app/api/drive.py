@@ -148,7 +148,10 @@ async def sync_status(principal: CurrentUser, session: DbSession):
         (
             await session.execute(
                 sa.select(Syllabus.folder_id, sa.func.count())
-                .where(Syllabus.folder_id.in_([f.id for f, _ in rows]), Syllabus.drive_missing_at.is_(None))
+                .where(Syllabus.folder_id.in_([f.id for f, _ in rows]),
+                    Syllabus.drive_missing_at.is_(None),
+                    Syllabus.excluded_at.is_(None),
+                )
                 .group_by(Syllabus.folder_id)
             )
         ).all()

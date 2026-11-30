@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import passwords
 from app.enums import Role
 from app.models import Program, RoleAssignment, School, User
+from app.services import syllabus_authors
 from app.services.demo_users import SCHOOLS
 
 
@@ -127,6 +128,8 @@ async def add_user(
     ):
         user.roles.append(RoleAssignment(role=role, school_id=school_id, program_id=program_id))
     await session.flush()
+    if created:  # Drive syllabi that wait for this person's account are linked to it now
+        await syllabus_authors.relink(session, email)
     return user, created
 
 

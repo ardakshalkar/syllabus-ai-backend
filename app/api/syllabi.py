@@ -1,5 +1,6 @@
 import difflib
 import uuid
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 import sqlalchemy as sa
@@ -8,15 +9,22 @@ from fastapi.responses import FileResponse, Response
 
 from app.ai.extraction import ExtractionError
 from app.api.common import run_out, version_out
-from app.auth.rbac import ensure_can_check, ensure_can_view, ensure_course_lead, manages_school
+from app.auth.rbac import (
+    ensure_can_check,
+    ensure_can_view,
+    ensure_course_lead,
+    is_matched_author,
+    manages_school,
+)
 from app.deps import CurrentUser, DbSession
 from app.documents import ExtractedDocument
 from app.enums import AiStatus, ApprovalStage, RunStatus, Severity, Trigger, VersionSource, severity
-from app.models import AssessmentRun, SyllabusVersion, UploadFolder
+from app.models import ApprovalEvent, AssessmentRun, SyllabusVersion, UploadFolder
 from app.schemas.common import Page, Schema
 from app.schemas.syllabus import (
     CompareOut,
     CriterionResultOut,
+    ExclusionIn,
     RunOut,
     RunResultsOut,
     StatusChange,
@@ -32,6 +40,8 @@ from app.services.sessions import ensure_can_force
 from app.storage import files
 from app.storage.drive import explain_error
 from app.workers import dispatch
+
+LEFT_OUT = "An administrator left this syllabus out of the system; put it back first."
 
 router = APIRouter(tags=["syllabi"])
 
@@ -54,6 +64,7 @@ async def list_syllabi(
         None, description="Only syllabi that arrived through this School folder"
     ),
     include_missing: bool = Query(False, description="Also syllabi whose file left Google Drive"),
+    include_excluded: bool = Query(False, description="Also syllabi a School administrator left out"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
@@ -70,6 +81,7 @@ async def list_syllabi(
         discipline,
         include_missing,
         folder_id,
+        include_excluded,
     )
     items, total = await syllabi.list_syllabi(session, principal, filters, limit=limit, offset=offset)
     return Page(items=items, total=total, limit=limit, offset=offset)
@@ -102,10 +114,43 @@ async def get_syllabus(syllabus_id: uuid.UUID, principal: CurrentUser, session: 
         **detail,
         "is_course_lead": detail["course_lead_id"] == principal.id,
         "can_check": detail["course_lead_id"] == principal.id
+        or is_matched_author(principal, syllabus)
         or manages_school(principal, detail["school_id"]),
         "available_transitions": await approval.available_transitions(session, principal, syllabus),
         "latest_run_id": latest.id if latest else None,
     }
+
+
+@router.put("/syllabi/{syllabus_id}/exclusion", response_model=SyllabusDetail)
+async def set_exclusion(
+    syllabus_id: uuid.UUID, body: ExclusionIn, principal: CurrentUser, session: DbSession
+):
+    """Leave a syllabus out of the system, or put it back: whoever manages its School, however it arrived."""
+    syllabus = await syllabi.get_syllabus(session, syllabus_id, lock=True)
+    await ensure_can_view(session, principal, syllabus)
+    detail = await syllabi.syllabus_detail(session, principal, syllabus_id)
+    if not manages_school(principal, detail["school_id"]):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the School's administrators can do this")
+    if body.excluded:
+        syllabus.excluded_at, syllabus.excluded_by = datetime.now(UTC), principal.id
+        syllabus.exclusion_reason = (body.reason or "").strip() or None
+    else:
+        syllabus.excluded_at = syllabus.excluded_by = syllabus.exclusion_reason = None
+    session.add(
+        ApprovalEvent(
+            syllabus_id=syllabus.id,
+            kind="comment",
+            actor_id=principal.id,
+            comment=(
+                "Left out of the system"
+                + (f": {syllabus.exclusion_reason}" if syllabus.exclusion_reason else "")
+            )
+            if body.excluded
+            else "Put back into the system",
+        )
+    )
+    await session.commit()
+    return await get_syllabus(syllabus_id, principal, session)
 
 
 @router.post("/syllabi/{syllabus_id}/versions", response_model=UploadOut, status_code=status.HTTP_201_CREATED)
@@ -118,6 +163,8 @@ async def upload_version(
 ):
     syllabus = await syllabi.get_syllabus(session, syllabus_id, lock=True)
     await ensure_course_lead(session, principal, syllabus.course_id)
+    if syllabus.excluded_at:
+        raise HTTPException(status.HTTP_409_CONFLICT, LEFT_OUT)
     data = await file.read()
     version = await syllabi.add_version(
         session,
@@ -277,8 +324,10 @@ async def recheck(
     version = await syllabi.get_version(session, version_id)
     syllabus = await syllabi.get_syllabus(session, version.syllabus_id)
     await ensure_can_view(session, principal, syllabus)
-    await ensure_can_check(session, principal, syllabus.course_id)
+    await ensure_can_check(session, principal, syllabus.course_id, syllabus)
     ensure_can_force(principal, force)
+    if syllabus.excluded_at:
+        raise HTTPException(status.HTTP_409_CONFLICT, LEFT_OUT)
     run = await checks.create_run(
         session, version, trigger=Trigger.professor_manual, user_id=principal.id, force=force
     )

@@ -7,12 +7,13 @@ from typing import Annotated
 import sqlalchemy as sa
 from fastapi import APIRouter, Header, HTTPException, Response, status
 
-from app.auth.rbac import forbidden, manages_school
+from app.auth.rbac import ensure_intake, forbidden, manages_school
 from app.config import get_settings
 from app.deps import CurrentUser, DbSession
 from app.enums import (
     AiStatus,
     ApprovalStage,
+    IntakeMode,
     Role,
     RunStatus,
     SessionItemStatus,
@@ -50,7 +51,9 @@ from app.schemas.catalog import (
     FolderOut,
     FolderPatch,
     FolderReadOut,
+    IntakeModeIn,
     IntegrationsOut,
+    MyCourseIn,
     ProfessorOut,
     ProgramDetailOut,
     ProgramIn,
@@ -357,6 +360,82 @@ async def create_course(body: CourseIn, principal: CurrentUser, session: DbSessi
     )
 
 
+@router.put("/schools/{school_id}/intake-mode", response_model=SchoolOut)
+async def set_intake_mode(
+    school_id: uuid.UUID, body: IntakeModeIn, principal: CurrentUser, session: DbSession
+):
+    """Switch how this School takes syllabi: collected from Drive, or uploaded by its professors. Syllabi
+    already in the system stay; only the way new ones arrive changes."""
+    ensure_can_manage(principal, school_id)
+    school = await session.get(School, school_id)
+    if school is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "School not found")
+    school.intake_mode = body.intake_mode.value
+    await session.commit()
+    return school
+
+
+def _course_slug(school: School, name: str) -> str:
+    """A url-safe slug from the school's and the course's name; the random tail keeps two courses apart."""
+    words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "course"
+    return f"{school.slug}-{words[: 59 - len(school.slug) - 7].strip('-') or 'course'}-{uuid.uuid4().hex[:6]}"
+
+
+@router.post("/my-courses", response_model=CourseOut, status_code=status.HTTP_201_CREATED)
+async def create_my_course(body: MyCourseIn, principal: CurrentUser, session: DbSession, response: Response):
+    """A professor adds the course they will upload a syllabus for, in a School whose professors upload.
+    They lead it. The same name under the same program is returned again (200) instead of added twice."""
+    if not principal.has(Role.professor):
+        raise forbidden("Only a professor can add a course to upload a syllabus for")
+    school = await session.get(School, body.school_id)
+    if school is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "School not found")
+    await ensure_intake(session, school.id, IntakeMode.upload)
+    programs = sa.select(Program).where(Program.school_id == school.id)
+    if body.program_id is not None:
+        program = await session.scalar(programs.where(Program.id == body.program_id))
+        if program is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "This School has no such program")
+    else:  # the School's placeholder program, the same one Drive courses are filed under
+        program = await session.scalar(programs.order_by(Program.code.is_not(None), Program.name).limit(1))
+        if program is None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "This School has no program yet: ask its administrator"
+            )
+    name = " ".join(body.name.split())
+    course = await session.scalar(
+        sa.select(Course).where(
+            Course.program_id == program.id,
+            sa.func.lower(Course.name) == name.lower(),
+            Course.lead_id == principal.id,
+        )
+    )
+    if course is None:
+        me = await session.get(User, principal.id)
+        assert me is not None
+        course = Course(
+            slug=_course_slug(school, name),
+            name=name,
+            program_id=program.id,
+            credits=body.credits,
+            lead_id=principal.id,
+        )
+        course.instructors = [me]
+        session.add(course)
+        await session.commit()
+    else:
+        response.status_code = status.HTTP_200_OK
+    return CourseOut(
+        id=course.id,
+        slug=course.slug,
+        name=course.name,
+        program_id=course.program_id,
+        credits=course.credits,
+        lead_id=course.lead_id,
+        instructor_ids=[principal.id],
+    )
+
+
 @router.get("/integrations", response_model=IntegrationsOut)
 async def integrations(_: CurrentUser) -> IntegrationsOut:
     """What each connection is backed by, for the Settings screen: read from the settings (and for Drive the
@@ -456,6 +535,7 @@ async def create_folder(school_id: uuid.UUID, body: FolderIn, principal: Current
     ensure_can_manage(principal, school_id)
     if await session.get(School, school_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "School not found")
+    await ensure_intake(session, school_id, IntakeMode.drive)
     folder = UploadFolder(
         school_id=school_id,
         path=body.path.strip(),
@@ -513,6 +593,7 @@ async def read_folder(folder_id: uuid.UUID, principal: CurrentUser, session: DbS
     The outcome, error included, is also kept on the folder for Syllabus collection."""
     folder = await _visible_folder(session, principal, folder_id)
     ensure_can_manage(principal, folder.school_id)
+    await ensure_intake(session, folder.school_id, IntakeMode.drive)
     # reuse=true: a listing taken in the last few minutes (by "Choose files") is used instead of a new one.
     report = await drive_catalog.sync_folder(
         folder.id, reuse_listing_s=drive_catalog.LISTING_REUSE_S if reuse else 0
@@ -769,6 +850,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     waiting = sa.and_(
         Syllabus.ai_status.not_in([AiStatus.checked, AiStatus.needs_revision, AiStatus.processing]),
         Syllabus.drive_missing_at.is_(None),
+        Syllabus.excluded_at.is_(None),
     )
     results = {
         school_id: (findings, unreadable, remaining, critical)

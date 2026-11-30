@@ -4,15 +4,23 @@ a School folder holds discipline folders, they hold the syllabus files."""
 import os
 import uuid
 
+import pytest
 import sqlalchemy as sa
 
 from app.config import get_settings
 from app.db import pg
 from app.enums import AiStatus, ApprovalStage, RunStatus, VersionSource
-from app.models import AssessmentRun, Course, Syllabus, SyllabusVersion, UploadFolder
+from app.models import AssessmentRun, Course, School, Syllabus, SyllabusVersion, UploadFolder
 from app.services import checks, drive_catalog
 from seed.samples import sample_syllabus
 from tests.conftest import create_syllabus, upload
+
+
+@pytest.fixture(autouse=True)
+async def _schools_collect_from_drive(ref):
+    """These tests are about Schools whose syllabi are collected from Drive (the demo Schools take uploads)."""
+    async with pg.session_scope() as session:
+        await session.execute(sa.update(School).values(intake_mode="drive"))
 
 
 def _school_folder() -> str:
@@ -273,7 +281,6 @@ async def test_delete_folder_removes_folder_and_its_drive_syllabi(ref, client_fo
         assert (await session.get(UploadFolder, folder_id)) is None
 
 
-
 async def test_delete_folder_closes_a_check_left_with_no_files(ref, client_for):
     """Its items went with the deleted syllabi; it sat "Running" at 0 of 0 files and never finished."""
     from app.auth.rbac import Principal
@@ -285,21 +292,32 @@ async def test_delete_folder_closes_a_check_left_with_no_files(ref, client_for):
     await drive_catalog.sync_folder(folder_id)
     await cost_estimate.count_new_files()  # a check takes only counted files
     principal = Principal.of(ref["users"]["admin.digital"])
-    common = dict(semester="Fall 2026", checks=list(CheckKind), scheduled_at=None,
-                  notify_provost=False, notify_school=False)
+    common = dict(
+        semester="Fall 2026",
+        checks=list(CheckKind),
+        scheduled_at=None,
+        notify_provost=False,
+        notify_school=False,
+    )
     async with pg.session_scope() as session:
         of_folder, runs = await sessions.create(
             session, principal, name="Folder", scope_type=SessionScope.folder, scope_ref=folder_id, **common
         )
         assert len(runs) == 2
     # A professor's own upload: removing the folder only detaches it, so a check of it keeps an item.
+    async with pg.session_scope() as session:  # the School switched to uploads; what it collected stays
+        await session.execute(sa.update(School).values(intake_mode="upload"))
     lead = client_for(ref["users"]["shalkar"])
     own = await create_syllabus(lead, ref["courses"]["ai"].id)
     await upload(lead, own["id"], sample_syllabus("own", with_issues=False))
     async with pg.session_scope() as session:
         of_school, runs = await sessions.create(
-            session, principal, name="School", scope_type=SessionScope.school,
-            scope_ref=ref["schools"]["digital"].id, **common
+            session,
+            principal,
+            name="School",
+            scope_type=SessionScope.school,
+            scope_ref=ref["schools"]["digital"].id,
+            **common,
         )
         assert len(runs) == 3
 
