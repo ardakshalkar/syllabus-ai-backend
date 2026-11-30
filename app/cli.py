@@ -366,6 +366,16 @@ async def _import_programs(codes: list[str], dry_run: bool) -> None:
         raise SystemExit(1)
 
 
+async def _link_authors(dry_run: bool) -> None:
+    """Match every Drive syllabus to its professor's account from the lecturer row of its stored text."""
+    from app.services import syllabus_authors
+
+    counts = await syllabus_authors.link_all(dry_run)
+    print(("dry run, nothing saved: " if dry_run else "") + f"{sum(counts.values())} Drive syllabi")
+    for status, n in counts.most_common():
+        print(f"  {status}: {n}")
+
+
 async def _main(args: argparse.Namespace) -> None:
     await init_mongo()
     try:
@@ -402,6 +412,8 @@ async def _main(args: argparse.Namespace) -> None:
 
             async with pg.session_scope() as session:
                 print(f"courses some study plan lists: {await sp.relink_courses(session)}")
+        elif args.command == "link-authors":
+            await _link_authors(args.dry_run)
         elif args.command == "drive-check":
             if not await _drive_check(args.folder, args.write):
                 raise SystemExit(1)
@@ -544,6 +556,11 @@ def main() -> None:
         "link-plans",
         help="re-find each course's programs in the active study plans from its syllabus already read",
     )
+    authors = sub.add_parser(
+        "link-authors",
+        help="match each Drive syllabus to its professor's account from the lecturer row of its stored text",
+    )
+    authors.add_argument("--dry-run", action="store_true", help="count each outcome, change nothing")
     check = sub.add_parser(
         "drive-check", help="check the Google Drive credentials and folders (GOOGLE_DRIVE_SETUP.md)"
     )

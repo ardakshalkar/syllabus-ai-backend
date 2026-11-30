@@ -55,9 +55,13 @@ _SCHOOLS = {
 _LANGUAGE_NAMES = {"en": "English", "ru": "Russian", "kk": "Kazakh"}
 
 
+# Words only the PDF uses, which the app's own translations do not have.
+_PDF_TEXTS = {"ru": {"In the syllabus": "В силлабусе"}, "kk": {"In the syllabus": "Силлабуста"}}
+
+
 def translator(lang: Lang):
     """`text` in `lang`, or as it is when there is no translation (English, or a name nobody translated)."""
-    table = _TEXTS.get(lang, {})
+    table = {**_TEXTS.get(lang, {}), **_PDF_TEXTS.get(lang, {})}
     return lambda text: table.get(text, text) if text else text
 
 
@@ -490,10 +494,12 @@ def _one_line(pdf: _Pdf, text: str, w: float) -> str:
 _TITLE, _META, _HEAD, _NAME, _BODY, _ROW, _SMALL = 14, 8.5, 11, 10, 9.5, 9, 8.5
 
 
-def _course(pdf: _Pdf, c: dict) -> None:
+def _course(pdf: _Pdf, c: dict, detailed: bool = False) -> None:
     """One course on one page, or on two when it has a lot to say. Critical findings get what is wrong in
     this syllabus and how to fix it; major ones a line each; minor ones a short list. Only a course that
-    would run past two pages has its critical explanations shortened, and past that its major list cut."""
+    would run past two pages has its critical explanations shortened, and past that its major list cut.
+    With `detailed` (the report asked for everything) every finding is a card with its explanation and fix,
+    and the course runs over as many pages as that takes."""
     tr = pdf.tr
     pdf.add_page()
     pdf.text_block(c["course_name"], _TITLE, bold=True, gap=1)
@@ -521,6 +527,10 @@ def _course(pdf: _Pdf, c: dict) -> None:
         if c[sev]:
             x += pdf.pill(x, y, f"{c[sev]} {tr(sev)}", fill, color, _SMALL) + 2
     pdf.set_y(y + 6)
+
+    if detailed:
+        _detailed_findings(pdf, c)
+        return
 
     crit = [f for f in c["findings"] if f["severity"] == "critical"]
     major = [f for f in c["findings"] if f["severity"] == "major"]
@@ -647,6 +657,103 @@ def _course(pdf: _Pdf, c: dict) -> None:
         pdf.text_block(minor_text, _SMALL, color=_MUTED, gap=0)
 
 
+# Per severity, the sizes a finding card is set in: (name, text) points. Minor findings are the smallest.
+_CARD = {"critical": (_NAME, _BODY), "major": (9.5, 9), "minor": (9, _SMALL)}
+
+
+def _one_space(text: str) -> str:
+    return " ".join(text.replace("<br>", " ").split())
+
+
+def _detailed_findings(pdf: _Pdf, c: dict) -> None:
+    """Every finding of a course as a card: number and name, what is wrong in this syllabus, the quote it rests
+    on, and how to fix it. Critical cards are the largest, minor ones the most compact. A card is kept whole
+    on one page; the course goes on to the next page when the cards run out of room."""
+    tr = pdf.tr
+    left, inner = pdf.l_margin + 4, pdf.width - 4
+    bottom = pdf.page_break_trigger - 2
+    fix_label = f"**{tr('How to fix')}:**"
+    quote_label = tr("In the syllabus")
+
+    def parts(f: dict) -> tuple[str, str, str]:
+        e = _finding_texts(f, pdf.lang)
+        evidence = _clip(_one_space(f.get("evidence") or ""), 240)
+        if f["severity"] == "critical":
+            # Critical findings keep the reviewed fix written for the criterion, as in the shorter report.
+            fix = e["fix"] or e["recommendation"]
+        else:
+            fix = e["recommendation"] or e["fix"]
+        return _clip(e["explanation"] or e["problem"], 900), evidence, _clip(fix, 700)
+
+    def height(f: dict, why: str, quote: str, fix: str) -> float:
+        name_size, size = _CARD[f["severity"]]
+        h = pdf.height_of(tr(f["name"]), name_size, inner - 12, bold=True) + 0.8
+        if why:
+            h += pdf.height_of(why, size, inner) + 0.8
+        if quote:
+            h += pdf.height_of(f"{quote_label}: «{quote}»", size - 0.5, inner - 3) + 0.8
+        if fix:
+            h += pdf.height_of(f"{fix_label} {fix}", size, inner - 5, markdown=True) + 3
+        return h + 3
+
+    for sev, color, rule in (
+        ("critical", _RED_TEXT, _RED),
+        ("major", _AMBER_TEXT, _AMBER),
+        ("minor", _MUTED, _GREY),
+    ):
+        group = [f for f in c["findings"] if f["severity"] == sev]
+        if not group:
+            continue
+        first = group[0]
+        # The heading goes with the first card, never alone at the bottom of a page.
+        why, quote, fix = parts(first)
+        if pdf.get_y() + height(first, why, quote, fix) + 12 > bottom:
+            pdf.add_page()
+        pdf.ln(3)
+        pdf.text_block(f"{tr(sev.capitalize())} · {len(group)}", _HEAD, bold=True, color=color, gap=1.5)
+        pdf.set_draw_color(*rule)
+        pdf.set_line_width(0.5)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.set_line_width(0.2)
+        pdf.ln(2.5)
+        name_size, size = _CARD[sev]
+        for f in group:
+            why, quote, fix = parts(f)
+            if pdf.get_y() + height(f, why, quote, fix) > bottom:
+                pdf.add_page()
+            top = pdf.get_y()
+            w = pdf.pill(left, top + 0.3, f["criterion_id"], _TILE, _MUTED, _SMALL)
+            pdf.set_xy(left + w + 2, top)
+            pdf.set_font("Body", "B", name_size)
+            pdf.set_text_color(*_INK)
+            pdf.multi_cell(
+                inner - w - 2, name_size * _LH, tr(f["name"]), align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT
+            )
+            pdf.ln(0.8)
+            if why:
+                pdf.text_block(why, size, color=(60, 60, 60), x=left, w=inner, gap=0.8)
+            if quote:
+                pdf.text_block(
+                    f"{quote_label}: «{quote}»", size - 0.5, color=_MUTED, x=left + 3, w=inner - 3, gap=0.8
+                )
+            if fix:
+                text = f"{fix_label} {fix}"
+                fh = pdf.height_of(text, size, inner - 5, markdown=True) + 2.4
+                fy = pdf.get_y()
+                pdf.set_fill_color(*_FIX_BG)
+                pdf.rect(left, fy, inner, fh, style="F", round_corners=True, corner_radius=1.5)
+                pdf.set_xy(left + 2.5, fy + 1.2)
+                pdf.set_text_color(*_FIX_TEXT)
+                pdf.set_font("Body", "", size)
+                pdf.multi_cell(
+                    inner - 5, size * _LH, text, align="L", markdown=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT
+                )
+                pdf.set_y(fy + fh)
+            pdf.set_fill_color(*_SEVERITY_BAR[sev])
+            pdf.rect(pdf.l_margin, top, 1.2, pdf.get_y() - top, style="F")
+            pdf.ln(2.4 if sev == "minor" else 3)
+
+
 def render_pdf(report: dict, lang: Lang = "en") -> bytes:
     """Set the report in a PDF: a summary page, then each course on a page of its own, its findings as cards."""
     tr = translator(lang)
@@ -660,7 +767,7 @@ def render_pdf(report: dict, lang: Lang = "en") -> bytes:
     pdf.add_page()
     _summary(pdf, report, scope)
     for c in report["courses"]:
-        _course(pdf, c)
+        _course(pdf, c, detailed=report.get("include") == "all")
     return bytes(pdf.output())
 
 

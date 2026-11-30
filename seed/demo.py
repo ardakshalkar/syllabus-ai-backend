@@ -74,10 +74,11 @@ SYLLABI = [
 ]
 
 
-async def _reference_data(session: AsyncSession) -> dict[str, dict]:
+async def _reference_data(session: AsyncSession, intake_mode: str = "drive") -> dict[str, dict]:
     if not await session.scalar(sa.select(RubricVersion.id).limit(1)):
         await import_rubric(session, RUBRIC)
-    schools = {slug: School(slug=slug, name=name) for slug, name in SCHOOLS}
+    # Every School collects from Drive unless told otherwise, as in real use; the tests ask for uploads.
+    schools = {slug: School(slug=slug, name=name, intake_mode=intake_mode) for slug, name in SCHOOLS}
     session.add_all(schools.values())
     await session.flush()
     programs = {

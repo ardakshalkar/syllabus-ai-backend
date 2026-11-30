@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from app.enums import AiStatus, EvaluationType, FolderStatus, Role
+from app.enums import AiStatus, EvaluationType, FolderStatus, IntakeMode, Role
 from app.schemas.common import Schema
 
 # Slugs appear in URLs and in `python -m app.cli add-user --school/--program`, so they stay url-safe.
@@ -21,6 +21,21 @@ class SchoolOut(Schema):
     id: uuid.UUID
     slug: str
     name: str
+    intake_mode: IntakeMode
+
+
+class IntakeModeIn(Schema):
+    intake_mode: IntakeMode
+
+
+class MyCourseIn(Schema):
+    """A professor adds the course they are about to upload a syllabus for."""
+
+    school_id: uuid.UUID
+    # One of the School's programs; left out, the course goes under the School's placeholder program.
+    program_id: uuid.UUID | None = None
+    name: Name
+    credits: Annotated[int, Field(gt=0, le=60)]
 
 
 class ProgramIn(Schema):

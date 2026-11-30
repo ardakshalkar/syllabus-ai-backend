@@ -53,6 +53,9 @@ class School(UUIDPk, Base):
 
     slug: Mapped[str] = mapped_column(sa.String(60), unique=True)
     name: Mapped[str] = mapped_column(sa.String(200))
+    # "drive" (administrators collect syllabi from Drive folders) or "upload" (professors upload their own):
+    # app.enums.IntakeMode. A School is in one mode at a time; the other way in is refused.
+    intake_mode: Mapped[str] = mapped_column(sa.String(10), default="drive", server_default="drive")
 
 
 class Program(UUIDPk, Base):

@@ -106,7 +106,7 @@ async def ref(stack) -> dict:
 
     drive_config.forget()
     async with pg.session_scope() as session:
-        return await _reference_data(session)
+        return await _reference_data(session, intake_mode="upload")
 
 
 @pytest.fixture

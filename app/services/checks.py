@@ -53,6 +53,7 @@ from app.services import (
     run_live,
     run_progress,
     study_plans,
+    syllabus_authors,
     translations,
 )
 from app.services.notifications import notify
@@ -417,6 +418,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
             if not force and await _reuse(run_id, version, rubric_version_id, checks, rubric):
                 return
             content = await load_content(version)
+            await syllabus_authors.record(version, content.raw_text)  # who wrote it; never fails the check
             library_report = await literature_in_library(content) if CheckKind.library in checks else None
             programs = await program_context(course_id, content)
             how = check_mode.evaluator(mode)
