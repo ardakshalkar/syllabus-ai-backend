@@ -124,10 +124,12 @@ async def frequent_issues(
         await session.execute(
             sa.select(
                 Criterion.code,
-                Criterion.name,
-                Criterion.critical,
-                Principle.number,
-                Principle.name,
+                # A criterion exists once per rubric version, and versions can differ in name or critical flag:
+                # group by code alone so it comes back as one row (critical if any version says so).
+                sa.func.max(Criterion.name),
+                sa.func.bool_or(Criterion.critical),
+                sa.func.max(Principle.number),
+                sa.func.max(Principle.name),
                 sa.func.count(sa.distinct(latest.c.syllabus_id)).label("n"),
                 sa.func.count(sa.distinct(latest.c.syllabus_id)).filter(
                     CriterionOutcome.status == ResultStatus.not_compliant
@@ -137,7 +139,7 @@ async def frequent_issues(
             .join(Criterion, Criterion.id == CriterionOutcome.criterion_id)
             .join(Principle, Principle.id == Criterion.principle_id)
             .where(CriterionOutcome.status.in_(ISSUE_STATUSES))
-            .group_by(Criterion.code, Criterion.name, Criterion.critical, Principle.number, Principle.name)
+            .group_by(Criterion.code)
             .order_by(sa.desc("n"), Criterion.code)
             .limit(limit)
         )
