@@ -107,6 +107,9 @@ class AssessmentRun(UUIDPk, CreatedAt, Base):
     # The programs the check compared the syllabus with, and why those (app.models.alignment.ProgramBasis).
     program_basis: Mapped[str | None] = mapped_column(sa.String(20))
     program_ids: Mapped[list[str] | None] = mapped_column(sa.JSON)
+    # What those programs said when the check ran (goal, outcomes, passport matrix: program_links.fingerprint); a
+    # later check reuses this one only if they still say it. None for a check from before Dec 2026.
+    program_fingerprint: Mapped[str | None] = mapped_column(sa.String(64))
     # Set by an administrator to ask the AI again even when an earlier check of the same file can be reused.
     force: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
     # The earlier completed check whose result this one took, because the file, the rubric and the programs
