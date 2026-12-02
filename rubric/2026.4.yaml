@@ -39,7 +39,8 @@ principles:
           without a difference in meaning.
           Check: identify sections with no link to the learning outcomes. The link may be shown through
           the assignments and assessment; a weekly plan without a learning-outcome column, or without
-          outcomes against each week, is not a defect.
+          outcomes against each week, is not a defect. Outcomes named in the assessment table or in the task
+          descriptions are a sufficient link: do not ask for them in the course structure or weekly plan.
       - name: Course progresses from simple to complex
         guidance: >-
           Indicators: the order of topics is not random; complexity increases; skills and concepts
@@ -242,7 +243,9 @@ principles:
           Indicators: assessment criteria are stated; requirements are described; weights are given.
           Check: look for words such as criteria, points, weight, percent; flag missing explanations of
           the assessment criteria. Criteria and weights are enough: do not ask for level descriptors (high,
-          medium, low performance). Flag a formula or weights that contradict each other across sections.
+          medium, low performance). Compare every statement of the grade's make-up and flag any contradiction,
+          e.g. the text gives current work 40% and the exam 60% while the formula multiplies current work by
+          0.6 and the exam by 0.4, or the weights of the tasks do not match the shares stated elsewhere.
       - name: Workload is distributed evenly across the course
         guidance: >-
           Indicators: not all assessment is at the end of the course; there is continuous assessment.
