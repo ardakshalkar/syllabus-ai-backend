@@ -49,6 +49,7 @@ from app.models import (
 from app.services import (
     check_mode,
     drive_catalog,
+    passport_matrix,
     program_links,
     run_live,
     run_progress,
@@ -273,6 +274,8 @@ class ProgramContext:
     outcome_ids: dict[tuple[str, int], uuid.UUID] = field(
         default_factory=dict
     )  # (program code, number) -> id
+    # The outcomes each program's passport matrix assigns to the course, where it is found there for sure.
+    matrix: list[passport_matrix.MatrixRow] = field(default_factory=list)
 
 
 def _codes(programs: list[Program], most: int = 4) -> str:
@@ -309,6 +312,13 @@ async def program_context(
         legacy = await session.scalar(sa.select(Program.passport_text).where(Program.id == course.program_id))
         if found.graded:
             out.context[PASSPORT] = program_links.passport(found.programs, language)
+            # The passport's achievability matrix: which of those outcomes this course is to serve.
+            header = study_plans.syllabus_header(content.raw_text)
+            names = passport_matrix.course_names(course, header.title if header else None)
+            for p in found.programs:
+                if row := passport_matrix.assigned(p, names):
+                    out.matrix.append(row)
+                    out.context[PASSPORT] += "\n\n" + passport_matrix.context_line(row)
         elif legacy:
             out.context[PASSPORT] = legacy  # a passport pasted on the course's program by hand
         elif found.programs:
