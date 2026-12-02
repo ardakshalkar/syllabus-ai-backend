@@ -209,6 +209,9 @@ async def extract_structure(
 
     `raw_text` (what the models read and evidence is checked against) is the Markdown. `paragraphs` stay those of
     the line extraction (`base`) when given: the version diff and applying proposals match against them."""
+    from app.ai.markdown import rejoin_split_rows
+
+    markdown = rejoin_split_rows(markdown)
     data = await llm.complete_json(
         purpose="structure", system=SYSTEM, user=markdown, schema=SCHEMA, run_id=run_id, trace=trace
     )

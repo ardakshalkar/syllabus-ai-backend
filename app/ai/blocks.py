@@ -144,7 +144,7 @@ def lines(raw_text: str) -> list[str]:
 # A block longer than this is split, so a quote points at a passage rather than at a whole table: Markdown keeps a
 # table row on one line, cell breaks become double spaces, and a nested table can make one row a page long.
 MAX_BLOCK = 300
-_BREAK = re.compile(r"\s{2,}| \| ")
+_LINE_BREAK = re.compile(r"\s{2,}")
 _DASHES = re.compile(r"^[\s|:-]*$")
 
 
@@ -175,14 +175,20 @@ def pieces(raw_text: str) -> list[tuple[str, str | None]]:
         if len(text) <= MAX_BLOCK:
             out.append((text, category))
             continue
+        # Passages of different cells stay apart with " | " even when they share a block: joined with a plain
+        # space, the end of one cell read as the start of the next ("…проблем Письменный экзамен"), and the model
+        # reported broken sentences that are not in the syllabus (Provost review, 27 Nov 2026).
         current = ""
-        for part in (p.strip() for p in _BREAK.split(text) for p in _short(p)):
-            if not part or _DASHES.match(part):
-                continue
-            if current and len(current) + 1 + len(part) > MAX_BLOCK:
-                out.append((current, category))
-                current = ""
-            current = f"{current} {part}".strip()
+        for cell in text.split(" | "):
+            sep = " | "
+            for part in (p.strip() for p in _LINE_BREAK.split(cell) for p in _short(p)):
+                if not part or _DASHES.match(part):
+                    continue
+                if current and len(current) + len(sep) + len(part) > MAX_BLOCK:
+                    out.append((current, category))
+                    current = ""
+                current = f"{current}{sep}{part}" if current else part
+                sep = " "
         if current:
             out.append((current, category))
     return out
