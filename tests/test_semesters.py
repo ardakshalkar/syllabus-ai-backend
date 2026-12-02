@@ -39,9 +39,10 @@ async def test_only_an_unused_semester_can_be_deleted(ref, client_for):
     current = (await provost.post("/semesters", json={"name": "Fall 2026"})).json()
     assert (await provost.patch(f"/semesters/{current['id']}", json={"is_current": True})).status_code == 200
     assert (await provost.delete(f"/semesters/{current['id']}")).status_code == 409
-    # A semester something already names: a folder registered for it.
+    # A semester something already names: a folder registered for it, which a School that collects from Drive has.
     used = (await provost.post("/semesters", json={"name": "Autumn 2027"})).json()
     school = (await provost.get("/schools")).json()[0]
+    await provost.put(f"/schools/{school['id']}/intake-mode", json={"intake_mode": "drive"})
     folder = {"path": "Autumn 2027", "semester": "Autumn 2027"}
     assert (await provost.post(f"/schools/{school['id']}/folders", json=folder)).status_code == 201
     assert (await provost.delete(f"/semesters/{used['id']}")).status_code == 409

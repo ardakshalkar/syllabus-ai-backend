@@ -84,10 +84,12 @@ async def test_a_new_upload_of_the_same_file_takes_the_earlier_result(ref, clien
 
 
 async def test_a_new_drive_revision_with_the_same_bytes_is_not_sent_to_the_ai(ref, client_for, monkeypatch):
+    admin = client_for(ref["users"]["admin.digital"])
+    # The test Schools take uploads until switched; this one collects from Drive.
+    await admin.put(f"/schools/{ref['schools']['digital'].id}/intake-mode", json={"intake_mode": "drive"})
     root = _school_folder()
     await drive_catalog.sync_folder(await _link(ref, root))
     syllabus, _ = (await _drive_syllabi())[0]
-    admin = client_for(ref["users"]["admin.digital"])
     version = (await admin.get(f"/syllabi/{syllabus.id}/versions")).json()[0]
     assert (await admin.post(f"/versions/{version['id']}/runs")).status_code == 201
     from app.config import get_settings
