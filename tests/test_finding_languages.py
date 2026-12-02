@@ -34,7 +34,7 @@ def test_language_code():
     assert language_code("kk") == "kk"
 
 
-@pytest.mark.parametrize("code", ["2026.2", "2026.3"])
+@pytest.mark.parametrize("code", ["2026.2", "2026.3", "2026.4"])
 def test_texts_cover_every_criterion_of_the_rubric(code):
     path = RUBRIC.with_name(f"{code}.yaml")
     rubric = yaml.safe_load(path.read_text(encoding="utf-8"))
