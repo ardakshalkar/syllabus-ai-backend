@@ -1,8 +1,10 @@
 """Correct a program's learning outcomes by hand.
 
-The outcomes come from narxoz.edu.kz, which has mistakes (a repeated outcome, a missing language, a program with no
-outcomes at all). Editing marks the program (`outcomes_edited_at`), and `import-programs` then leaves its outcomes
-alone; `restore_from_site` reads the program from the site at once, puts its text back and takes the mark off.
+The outcomes come from the program passport where there is one (the authority, `import-passports`), otherwise from
+narxoz.edu.kz, which has mistakes (a repeated outcome, a missing language, a program with no outcomes at all). Both
+are machine readings. Editing marks the program (`outcomes_edited_at`), and neither import then touches its
+outcomes; `restore_from_site` puts the passport's text back, or reads the program from the site at once, and takes
+the mark off.
 
 An outcome is addressed by its number. Rows keep their id when the text changes, so the links earlier checks made to
 them stay. Deleting one removes its links and renumbers the ones after it.
@@ -133,9 +135,28 @@ async def remove(
 async def restore_from_site(
     session: AsyncSession, program: Program, audit: tuple[uuid.UUID, str] | None = None
 ) -> Program:
-    """Reads the program from narxoz.edu.kz now and puts the site's outcomes back, dropping the hand edits and the
-    links earlier checks made to outcomes that no longer exist. If the site cannot be read, or lists no outcomes for
-    the program, nothing changes: the edits and their protection from `import-programs` stay."""
+    """Puts the outcomes back as their source states them, dropping the hand edits and the links earlier checks made
+    to outcomes that no longer exist. The source is the program's current passport when it has one (the passport is
+    the authority); otherwise the program is read from narxoz.edu.kz now. If the site cannot be read, or lists no
+    outcomes for the program, nothing changes: the edits and their protection from `import-programs` stay."""
+    from app.services import passport_import
+
+    passport = program.current_passport
+    if passport is not None and passport_import.outcome_texts(passport):
+        passport_import.apply_to_program(program, passport)
+        if audit:
+            catalog_edit.record(
+                session,
+                user_id=audit[0],
+                channel=audit[1],
+                program=program,
+                entity="outcome",
+                action="restore",
+                summary=f"Put the outcomes from the {passport.year} passport back",
+            )
+        await session.commit()
+        await session.refresh(program)
+        return program
     if not program.site_slug:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This program has no page on narxoz.edu.kz to restore from"
@@ -155,6 +176,8 @@ async def restore_from_site(
             "The site lists no learning outcomes for this program, so there is nothing to restore; your edits are kept",
         )
     pi.replace_outcomes(program, site.outcomes)
+    program.goal = site.goal or None
+    program.outcomes_source = "site"
     program.outcomes_edited_at = None
     program.imported_at = datetime.now(UTC)
     if audit:

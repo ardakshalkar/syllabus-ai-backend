@@ -279,8 +279,9 @@ async def restore_outcomes(
     session: DbSession,
     x_client: Annotated[str | None, Header()] = None,
 ):
-    """Reads the program from narxoz.edu.kz now and puts the site's outcomes back (the hand edits are dropped).
-    502 when the site cannot be read and 409 when it lists no outcomes: the edits are then kept."""
+    """Puts the outcomes back as their source states them (the hand edits are dropped): the program's current
+    passport, or else narxoz.edu.kz read now. For the site, 502 when it cannot be read and 409 when it lists no
+    outcomes: the edits are then kept."""
     program = await _editable_program(session, principal, program_id)
     return ProgramDetailOut.of(
         await program_outcomes.restore_from_site(session, program, _audit(principal, x_client))

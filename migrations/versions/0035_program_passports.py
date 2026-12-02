@@ -69,9 +69,13 @@ def upgrade() -> None:
         sa.Column("match_score", sa.Integer(), nullable=True),
     )
     op.create_index("ix_passport_disciplines_passport_id", "passport_disciplines", ["passport_id"])
+    op.add_column(
+        "programs", sa.Column("outcomes_source", sa.String(10), nullable=False, server_default="site")
+    )
 
 
 def downgrade() -> None:
+    op.drop_column("programs", "outcomes_source")
     op.drop_table("passport_disciplines")
     op.drop_table("passport_outcomes")
     op.drop_table("program_passports")

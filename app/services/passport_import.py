@@ -9,6 +9,10 @@ The bundle is one JSON file:
 A passport is identified by code and year; importing it again replaces its outcomes and rows, which are machine
 readings nobody edits. Each row is matched by name to a discipline the site lists for the program, in the database
 it is imported into (discipline ids differ between databases). The latest edition of each code is marked current.
+
+The current edition's goal and outcomes are then copied onto the program, the passport being the authority over the
+site. Corrections are made there, on the program page (program_outcomes.py); a program whose outcomes were edited by
+hand keeps them until someone restores the passport's text.
 """
 
 import re
@@ -20,7 +24,7 @@ from rapidfuzz import fuzz
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import PassportDiscipline, PassportOutcome, Program, ProgramDiscipline, ProgramPassport
-from app.services.program_import import normalize_code
+from app.services.program_import import normalize_code, replace_outcomes
 
 # partial_ratio of a site name inside the row's text; lower scores were wrong names in Dec 2026
 MATCH_MIN = 85
@@ -123,4 +127,40 @@ async def import_bundle(session: AsyncSession, data: dict[str, Any]) -> list[dic
     for passport in (await session.scalars(sa.select(ProgramPassport))).all():
         passport.is_current = passport.year == latest[passport.code]
     await session.flush()
+
+    # The passport is the authority on the outcomes: the current edition's go onto the program, unless someone has
+    # edited the program's outcomes by hand since.
+    by_edition = {(r["code"], r["year"]): r for r in report}
+    for passport in (
+        await session.scalars(sa.select(ProgramPassport).where(ProgramPassport.is_current))
+    ).all():
+        line = by_edition.get((passport.code, passport.year))
+        if line is None or passport.program_id is None or not outcome_texts(passport):
+            continue
+        program = await session.get(Program, passport.program_id)
+        if program.outcomes_edited_at is not None:
+            line["program_outcomes"] = "kept, edited by hand"
+        else:
+            apply_to_program(program, passport)
+            line["program_outcomes"] = "set from the passport"
+    await session.flush()
     return report
+
+
+def _clean(text: dict | None) -> dict[str, str]:
+    return {lang: " ".join(v.split()) for lang, v in (text or {}).items() if v and v.strip()}
+
+
+def outcome_texts(passport: ProgramPassport) -> list[dict[str, str]]:
+    """The passport's outcomes in number order, empty languages left out (the shape ProgramOutcome.text has)."""
+    return [t for o in passport.outcomes if (t := _clean(o.text))]
+
+
+def apply_to_program(program: Program, passport: ProgramPassport) -> None:
+    """The program's outcomes and goal become the passport's. Outcome rows keep their ids by number, so the links
+    earlier checks made to them stay."""
+    replace_outcomes(program, outcome_texts(passport))
+    if goal := _clean(passport.goal):
+        program.goal = goal
+    program.outcomes_source = "passport"
+    program.outcomes_edited_at = None

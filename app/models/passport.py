@@ -5,8 +5,10 @@ The passports come as scanned PDFs (Provost office, Dec 2026). scripts/passports
 OCR vision model, the matrix by the table's grid, since the model misplaces marks between columns. The result is
 imported with `python -m app.cli import-passports <bundle.json>`.
 
-A passport is kept apart from the outcomes read from narxoz.edu.kz (ProgramOutcome): the two disagree for several
-programs, and which one a syllabus is checked against is a decision of its own.
+The passport is the authority on a program's outcomes (Ardak, Dec 2026): importing it copies the current edition's
+goal and outcomes onto the program (Program.outcomes_source = "passport"), where they are edited on the program page
+like any outcomes, and `import-programs` no longer overwrites them with the site's. The passport rows here stay the
+machine reading of the scan.
 """
 
 import uuid

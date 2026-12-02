@@ -165,6 +165,8 @@ class ImportReport:
     outcomes_kept: list[str] = field(
         default_factory=list
     )  # codes whose outcomes were edited by hand: not touched
+    # codes whose outcomes and goal come from the program passport: not touched
+    outcomes_from_passport: list[str] = field(default_factory=list)
     outcomes: int = 0
     disciplines: int = 0
 
@@ -254,8 +256,13 @@ async def import_programs(
         program.school_id = school.id
         program.site_slug = p.site_slug
         program.titles = p.titles
-        program.goal = p.goal or None
         program.imported_at = now
+        if program.outcomes_source == "passport":  # the passport wins over the site, goal and outcomes
+            report.outcomes_from_passport.append(p.code)
+            _sync_disciplines(program, p.disciplines)
+            report.disciplines += len(p.disciplines)
+            continue
+        program.goal = p.goal or None
         if program.outcomes_edited_at is None:
             replace_outcomes(program, p.outcomes)
             report.outcomes += len(p.outcomes)

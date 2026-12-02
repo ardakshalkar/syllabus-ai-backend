@@ -81,6 +81,48 @@ async def test_import_links_rows_to_site_disciplines_and_replaces_on_reimport(re
         assert [d.text for d in passport.disciplines] == ["Статистика"]
 
 
+async def test_the_passport_outcomes_win_and_are_edited_on_the_program(ref, client_for):
+    texts = [{"ru": f"РО паспорта {n}", "kk": "", "en": f"Passport LO {n}"} for n in (1, 2, 3)]
+    data = bundle()
+    data["passports"][0]["outcomes"] = [{"number": n, "text": t} for n, t in enumerate(texts, 1)]
+    async with pg.session_scope() as session:
+        await _program(session)
+        program_id = await session.scalar(sa.select(Program.id).where(Program.code == "6B04103"))
+        report = await pas.import_bundle(session, data)
+    assert report[0]["program_outcomes"] == "set from the passport"
+
+    kok = client_for(ref["users"]["kok"])
+    got = (await kok.get(f"/programs/{program_id}")).json()
+    assert got["outcomes_source"] == "passport" and got["passport_year"] == 2025
+    assert [o["text"] for o in got["outcomes"]] == [
+        {"ru": f"РО паспорта {n}", "en": f"Passport LO {n}"} for n in (1, 2, 3)
+    ]
+    assert got["goal"] == TEXT
+
+    # The site is imported again: it does not overwrite the passport's outcomes or goal.
+    async with pg.session_scope() as session:
+        site_report = await pi.import_programs(session, [site_program()])
+    assert site_report.outcomes_from_passport == ["6B04103"]
+    got = (await kok.get(f"/programs/{program_id}")).json()
+    assert len(got["outcomes"]) == 3 and got["goal"] == TEXT
+
+    # Corrected on the program page; a new passport import keeps the correction.
+    fixed = await kok.patch(f"/programs/{program_id}/outcomes/2", json={"text": {"ru": "Исправлено"}})
+    assert fixed.status_code == 200, fixed.text
+    async with pg.session_scope() as session:
+        report = await pas.import_bundle(session, data)
+    assert report[0]["program_outcomes"] == "kept, edited by hand"
+    got = (await kok.get(f"/programs/{program_id}")).json()
+    assert got["outcomes"][1]["text"] == {"ru": "Исправлено"} and got["outcomes_edited_at"]
+
+    # Restoring puts the passport's text back, without reading the site.
+    restored = await kok.delete(f"/programs/{program_id}/outcome-edits")
+    assert restored.status_code == 200, restored.text
+    body = restored.json()
+    assert body["outcomes_edited_at"] is None and body["outcomes_source"] == "passport"
+    assert body["outcomes"][1]["text"] == {"ru": "РО паспорта 2", "en": "Passport LO 2"}
+
+
 async def test_latest_edition_is_current(ref):
     async with pg.session_scope() as session:
         await pas.import_bundle(session, bundle(year=2024))

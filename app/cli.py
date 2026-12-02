@@ -305,7 +305,8 @@ async def _create_db() -> None:
 
 
 async def _import_passports(path: str, dry_run: bool) -> None:
-    """Program passports from the bundle scripts/passports/bundle.py writes; importing again replaces them."""
+    """Program passports from the bundle scripts/passports/read.py writes; importing again replaces them. The
+    current edition's outcomes and goal go onto the program unless they were edited there by hand."""
     import json
     from pathlib import Path
 
@@ -322,6 +323,7 @@ async def _import_passports(path: str, dry_run: bool) -> None:
         print(
             f"{'new' if r['created'] else 'replaced'} {r['code']} {r['year']}: {r['outcomes']} outcomes, "
             f"{r['rows']} matrix rows, {site}{warn}"
+            + (f"; program outcomes {r['program_outcomes']}" if r.get("program_outcomes") else "")
         )
     print(f"{'dry run, nothing saved: ' if dry_run else ''}{len(report)} passports")
 
@@ -381,6 +383,10 @@ async def _import_programs(codes: list[str], dry_run: bool) -> None:
     print(f"  {report.outcomes} learning outcomes, {report.disciplines} disciplines")
     if report.outcomes_kept:
         print(f"  outcomes edited by hand, left as they are: {', '.join(report.outcomes_kept)}")
+    if report.outcomes_from_passport:
+        print(
+            f"  outcomes and goal from the passport, left as they are: {len(report.outcomes_from_passport)}"
+        )
     for code, school in report.school_inferred:
         print(f"  {code}: the site gives no School; filed under {school} (same field of study)")
     for code, reason in report.skipped:
