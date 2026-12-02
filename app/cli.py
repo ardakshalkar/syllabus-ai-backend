@@ -3,7 +3,8 @@
 `python -m app.cli setup-schools`, `python -m app.cli add-test-users [--password]`,
 `python -m app.cli set-password EMAIL`, `python -m app.cli bootstrap` (Schools, rubric and test users at once),
 `python -m app.cli import-users users.csv`, `python -m app.cli import-programs [--dry-run] [--code 6B04103]`,
-`python -m app.cli import-study-plans var/study_plans.json [--dry-run]`.
+`python -m app.cli import-study-plans var/study_plans.json [--dry-run]`,
+`python -m app.cli import-passports var/passports.json [--dry-run]`.
 Re-find courses' programs in the active study plans: `python -m app.cli link-plans`."""
 
 import argparse
@@ -303,6 +304,28 @@ async def _create_db() -> None:
         await conn.close()
 
 
+async def _import_passports(path: str, dry_run: bool) -> None:
+    """Program passports from the bundle scripts/passports/bundle.py writes; importing again replaces them."""
+    import json
+    from pathlib import Path
+
+    from app.services.passport_import import import_bundle
+
+    data = json.loads(await asyncio.to_thread(Path(path).read_text, encoding="utf-8"))
+    async with pg.session_scope() as session:
+        report = await import_bundle(session, data)
+        if dry_run:
+            await session.rollback()
+    for r in report:
+        site = f"site disciplines matched {r['matched']}/{r['rows']}" if r["program"] else "not on the site"
+        warn = "" if r["highest_marked"] <= r["outcomes"] else f"  <-- marks up to РО {r['highest_marked']}"
+        print(
+            f"{'new' if r['created'] else 'replaced'} {r['code']} {r['year']}: {r['outcomes']} outcomes, "
+            f"{r['rows']} matrix rows, {site}{warn}"
+        )
+    print(f"{'dry run, nothing saved: ' if dry_run else ''}{len(report)} passports")
+
+
 async def _import_study_plans(path: str, dry_run: bool) -> None:
     """Learning plans from the PlatonusAIAdvisor export (scripts/export_study_plans.py); idempotent."""
     import json
@@ -407,6 +430,8 @@ async def _main(args: argparse.Namespace) -> None:
             await _import_programs(args.code, args.dry_run)
         elif args.command == "import-study-plans":
             await _import_study_plans(args.file, args.dry_run)
+        elif args.command == "import-passports":
+            await _import_passports(args.file, args.dry_run)
         elif args.command == "link-plans":
             from app.services import study_plans as sp
 
@@ -546,6 +571,14 @@ def main() -> None:
         "--code", action="append", default=[], metavar="CODE", help="only this program, e.g. 6B04103 (repeat)"
     )
     programs.add_argument("--dry-run", action="store_true", help="read and report, change nothing")
+    passports = sub.add_parser(
+        "import-passports",
+        help="load program passports (outcomes, achievability matrix) read by scripts/passports",
+    )
+    passports.add_argument("file", help="the bundle, e.g. var/passports.json")
+    passports.add_argument(
+        "--dry-run", action="store_true", help="report what would be imported, save nothing"
+    )
     plans = sub.add_parser(
         "import-study-plans",
         help="load learning plans from the PlatonusAIAdvisor export file (scripts/export_study_plans.py)",
