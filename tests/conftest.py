@@ -26,6 +26,9 @@ def _no_hosted_models(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     monkeypatch.setenv("OCR_MODEL", "")
     monkeypatch.setenv("LLM_PROVIDER_ORDER", "")  # host pinning in .env changes the request the tests expect
+    # A real Drive service account in .env would be what the app falls back to once a test removes its own key.
+    monkeypatch.setenv("DRIVE_PROVIDER", "stub")
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_FILE", "no-google-key.json")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

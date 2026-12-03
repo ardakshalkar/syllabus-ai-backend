@@ -139,8 +139,11 @@ async def test_folder_configuration(ref, client_for):
     cleared = await admin.patch(f"/folders/{folder.id}", json={"drive_folder_id": None})
     assert cleared.json()["drive_folder_id"] is None and cleared.json()["path"] == "Renamed"
 
+    # Folders are for a School that collects from Drive; the test Schools take uploads until switched.
+    school = ref["schools"]["digital"].id
+    await admin.put(f"/schools/{school}/intake-mode", json={"intake_mode": "drive"})
     created = await admin.post(
-        f"/schools/{ref['schools']['digital'].id}/folders",
+        f"/schools/{school}/folders",
         json={"path": "New", "semester": "Fall 2026", "drive_folder_id": "abcdefghij"},
     )
     assert created.status_code == 201 and created.json()["drive_folder_id"] == "abcdefghij"
@@ -171,7 +174,9 @@ async def test_refused_account_stores_nothing(ref, client_for, monkeypatch):
 
 async def test_folder_name_repeats_across_semesters_but_not_within_one(ref, client_for):
     admin = client_for(ref["users"]["admin.digital"])
-    url = f"/schools/{ref['schools']['digital'].id}/folders"
+    school = ref["schools"]["digital"].id
+    await admin.put(f"/schools/{school}/intake-mode", json={"intake_mode": "drive"})
+    url = f"/schools/{school}/folders"
     body = {"path": "Syllabi", "semester": "Fall 2026"}
 
     assert (await admin.post(url, json=body)).status_code == 201
