@@ -633,6 +633,7 @@ async def update_folder(folder_id: uuid.UUID, body: FolderPatch, principal: Curr
     if folder is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
     ensure_can_manage(principal, folder.school_id)
+    await course_list.ensure_writable(session, folder.semester)
     # Sending null for drive_folder_id disconnects the folder; other fields ignore null.
     if "drive_folder_id" in body.model_fields_set:
         folder.drive_folder_id = await _checked_drive_folder(body.drive_folder_id)
