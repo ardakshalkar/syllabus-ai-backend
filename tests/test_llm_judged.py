@@ -55,3 +55,20 @@ def test_structure_findings_reach_the_model_as_hints():
     assert STRUCTURE_HINTS in prompt
     assert "reliable" not in prompt
     assert "LO2 is not mapped to an assessment" in prompt
+
+def test_rubric_2026_4_amends_2026_3_after_the_expert_review():
+    old = yaml.safe_load(RUBRIC.read_text(encoding="utf-8"))
+    new = yaml.safe_load(RUBRIC.with_name("2026.4.yaml").read_text(encoding="utf-8"))
+    assert new["code"] == "2026.4"
+    names = {p["number"]: [c["name"] for c in p["criteria"]] for p in new["principles"]}
+    old_names = {p["number"]: [c["name"] for c in p["criteria"]] for p in old["principles"]}
+    # Same numbers everywhere except the end of groups 8 and 9: 8.5 added, 9.5 (appeal) removed.
+    assert names[8][:4] == old_names[8] and names[8][4] == "Special educational needs are taken into account"
+    assert names[9] == old_names[9][:4]
+    assert all(names[n] == old_names[n] for n in (1, 2, 3, 4, 5, 6, 7))
+    criteria = [c for p in new["principles"] for c in p["criteria"]]
+    assert len(criteria) == 49
+    assert not [c for c in criteria if c.get("evaluation_type") == "deterministic"]
+    assert {c["name"] for c in criteria if c.get("critical")} == {
+        c["name"] for p in old["principles"] for c in p["criteria"] if c.get("critical")
+    } - {"Mechanisms for correcting errors and appeal exist"}
