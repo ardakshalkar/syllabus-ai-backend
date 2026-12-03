@@ -283,6 +283,26 @@ async def candidates(session: AsyncSession, course: Course, *, text: str | None 
     return Candidates(ProgramBasis.school if pool else None, pool)
 
 
+def fingerprint(programs: list[Program]) -> str:
+    """A hash of what a check is given about these programs: their goals and outcomes, and the current passport's
+    matrix (which outcomes each discipline serves). An outcome corrected on the program page, or a new passport,
+    changes it, so an earlier check of the same file is not reused."""
+    import hashlib
+    import json
+
+    def one(p: Program) -> list:
+        passport = p.current_passport
+        matrix = (
+            [passport.year, [[r.text, sorted(r.outcome_numbers or [])] for r in passport.disciplines]]
+            if passport
+            else None
+        )
+        return [p.code, p.goal, [[o.number, o.text] for o in p.outcomes], matrix]
+
+    data = sorted((one(p) for p in programs), key=lambda x: x[0] or "")
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 def pick(texts: dict | None, language: str | None) -> str:
     """A text the site gives in up to three languages: this language if there, else the first that is."""
     texts = texts or {}

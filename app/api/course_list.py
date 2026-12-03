@@ -41,6 +41,7 @@ async def get_course_list(
 async def add_course(body: s.CourseIn, principal: CurrentUser, session: DbSession, x_client: XClient = None):
     """Add a course to a program's list; a course with the same code (or title, when it has no code) is updated."""
     program = await svc.program_for_edit(session, principal, body.program_id)
+    await svc.ensure_writable(session, body.semester)
     channel = channel_of(x_client)
     row, _ = await svc.upsert(
         session,
@@ -54,14 +55,16 @@ async def add_course(body: s.CourseIn, principal: CurrentUser, session: DbSessio
         source=_source(channel),
         user_id=principal.id,
         channel=channel,
+        teachers=svc.clean_teachers(body.teachers),
     )
     await session.commit()
-    return s.ListCourse.model_validate({**row.__dict__, "names": row.names or {}})
+    return await svc.course_out_one(session, row)
 
 
 @router.post("/course-list/courses/bulk", response_model=dict)
 async def add_courses(body: s.RowsIn, principal: CurrentUser, session: DbSession, x_client: XClient = None):
     """Add several courses at once, e.g. the ones picked from a study plan's draft. Nothing is removed."""
+    await svc.ensure_writable(session, body.semester)
     channel = channel_of(x_client)
     counts = {"add": 0, "update": 0, "same": 0}
     programs = {}
@@ -80,6 +83,7 @@ async def add_courses(body: s.RowsIn, principal: CurrentUser, session: DbSession
             source=body.source if body.source == "plan" else _source(channel),
             user_id=principal.id,
             channel=channel,
+            teachers=svc.clean_teachers(r.teachers),
         )
         counts[action] += 1
     await session.commit()
@@ -94,12 +98,14 @@ async def update_course(
     session: DbSession,
     x_client: XClient = None,
 ):
-    """Change a course of the list: its code, title, credits, or the retake mark."""
+    """Change a course of the list: its code, title, credits, retake mark, teachers, or confirm a copied one.
+    Any change also confirms a course copied from the previous semester."""
     row, program = await svc.course_for_edit(session, principal, course_id)
+    await svc.ensure_writable(session, row.semester)
     await svc.patch(session, row, program, body, user_id=principal.id, channel=channel_of(x_client))
     await session.commit()
     await session.refresh(row)
-    return s.ListCourse.model_validate({**row.__dict__, "names": row.names or {}})
+    return await svc.course_out_one(session, row)
 
 
 @router.delete("/course-list/courses/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -108,6 +114,7 @@ async def delete_course(
 ):
     """Remove a course from the list. Its syllabi stay; they show as not in the list."""
     row, program = await svc.course_for_edit(session, principal, course_id)
+    await svc.ensure_writable(session, row.semester)
     await svc.remove(session, row, program, user_id=principal.id, channel=channel_of(x_client))
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -168,11 +175,39 @@ async def preview_file(body: s.FileIn, principal: CurrentUser, session: DbSessio
 async def apply_file(body: s.FileIn, principal: CurrentUser, session: DbSession, x_client: XClient = None):
     """Load the file: for every program in it, the file becomes its list. Rows with errors are skipped."""
     await _school(session, body.school_id)
+    await svc.ensure_writable(session, body.semester)
     preview = await svc.file_apply(
         session, principal, body.school_id, body.semester, body.csv, channel=channel_of(x_client)
     )
     await session.commit()
     return preview
+
+
+@router.post("/course-list/confirm", response_model=dict)
+async def confirm_courses(
+    body: s.ConfirmIn, principal: CurrentUser, session: DbSession, x_client: XClient = None
+):
+    """Confirm the courses copied from the previous semester, of one program or of a whole School."""
+    await svc.ensure_writable(session, body.semester)
+    n = await svc.confirm(
+        session,
+        principal,
+        body.semester,
+        program_id=body.program_id,
+        school_id=body.school_id,
+        channel=channel_of(x_client),
+    )
+    await session.commit()
+    return {"confirmed": n}
+
+
+@router.get("/course-list/mine", response_model=list[s.MyCourse])
+async def my_courses(
+    principal: CurrentUser, session: DbSession, semester: str = Query(min_length=1, max_length=40)
+):
+    """The confirmed courses of the semester's list that name the caller as a teacher, with their syllabi and the
+    School's Drive folders. Naming a teacher is optional, so this is often empty; it grants nothing."""
+    return await svc.mine(session, principal, semester)
 
 
 @router.get("/course-list/plan-draft", response_model=s.PlanDraft)

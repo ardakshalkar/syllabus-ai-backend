@@ -79,6 +79,9 @@ class Program(UUIDPk, Base):
     outcomes_edited_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     # Set when someone changed the program's name, level or passport by hand: a later import keeps those too.
     details_edited_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Where the outcomes and goal came from: "site" (narxoz.edu.kz) or "passport" (the program passport, which wins:
+    # `import-programs` then leaves them alone). Hand edits are marked by outcomes_edited_at either way.
+    outcomes_source: Mapped[str] = mapped_column(sa.String(10), default="site", server_default="site")
 
     outcomes: Mapped[list["ProgramOutcome"]] = relationship(
         order_by="ProgramOutcome.number", cascade="all, delete-orphan", lazy="selectin"
@@ -86,6 +89,17 @@ class Program(UUIDPk, Base):
     disciplines: Mapped[list["ProgramDiscipline"]] = relationship(
         order_by="ProgramDiscipline.number", cascade="all, delete-orphan", lazy="selectin"
     )
+    passports: Mapped[list["ProgramPassport"]] = relationship(  # noqa: F821
+        order_by="ProgramPassport.year", lazy="selectin", viewonly=True
+    )
+
+    @property
+    def current_passport(self):
+        """The passport edition in force, or None; also None when the passports are not loaded (a program just made
+        here, which an async session cannot lazy-load for)."""
+        if "passports" in sa.inspect(self).unloaded:
+            return None
+        return next((p for p in self.passports if p.is_current), None)
 
 
 class ProgramOutcome(UUIDPk, Base):

@@ -14,6 +14,7 @@ from app.models.org import (
     User,
     course_instructors,
 )
+from app.models.passport import PassportDiscipline, PassportOutcome, ProgramPassport
 from app.models.rubric import Criterion, Principle, RubricVersion
 from app.models.semester import Semester
 from app.models.study_plan import (
@@ -59,7 +60,10 @@ __all__ = [
     "LinkSource",
     "Notification",
     "OutcomeLink",
+    "PassportDiscipline",
+    "PassportOutcome",
     "Principle",
+    "ProgramPassport",
     "Program",
     "ProgramBasis",
     "ProgramDiscipline",

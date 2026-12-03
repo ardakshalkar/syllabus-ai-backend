@@ -66,6 +66,65 @@ async def test_checking_an_unchanged_file_again_takes_the_earlier_result(ref, cl
     assert detail["issues"] > 0  # the counts are the earlier check's
 
 
+async def _course_program(ref) -> uuid.UUID:
+    from app.models import CourseProgram, LinkSource, Program, ProgramOutcome
+
+    async with pg.session_scope() as session:
+        program = Program(
+            slug="6b06199",
+            code="6B06199",
+            name="Program 6B06199",
+            school_id=ref["schools"]["digital"].id,
+            degree_level="Bachelor",
+            outcomes=[ProgramOutcome(number=1, text={"en": "Builds models."})],
+            disciplines=[],
+        )
+        session.add(program)
+        await session.flush()
+        session.add(
+            CourseProgram(course_id=ref["courses"]["ai"].id, program_id=program.id, source=LinkSource.manual)
+        )
+        return program.id
+
+
+async def test_changed_program_outcomes_send_the_same_file_to_the_ai_again(ref, client_for, monkeypatch):
+    from app.models import Program
+
+    program_id = await _course_program(ref)
+    _, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    calls = _count_ai_calls(monkeypatch)
+    assert (await lead.post(f"/versions/{version['id']}/runs")).json()["reused_from_id"]  # nothing changed
+
+    async with pg.session_scope() as session:  # an outcome corrected on the program page
+        program = await session.get(Program, program_id)
+        program.outcomes[0].text = {"en": "Builds and evaluates models."}
+    fresh = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert fresh["reused_from_id"] is None and calls == [1]
+    again = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert again["reused_from_id"] == fresh["id"] and calls == [1]
+
+
+async def test_a_check_from_before_fingerprints_is_reused_unless_the_outcomes_now_come_from_a_passport(
+    ref, client_for, monkeypatch
+):
+    from app.models import Program
+
+    program_id = await _course_program(ref)
+    _, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    async with pg.session_scope() as session:
+        await session.execute(sa.update(AssessmentRun).values(program_fingerprint=None))
+    calls = _count_ai_calls(monkeypatch)
+    assert (await lead.post(f"/versions/{version['id']}/runs")).json()["reused_from_id"]
+
+    async with pg.session_scope() as session:
+        await session.execute(sa.update(AssessmentRun).values(program_fingerprint=None))
+        (await session.get(Program, program_id)).outcomes_source = "passport"
+    assert (await lead.post(f"/versions/{version['id']}/runs")).json()["reused_from_id"] is None
+    assert calls == [1]
+
+
 async def test_a_new_upload_of_the_same_file_takes_the_earlier_result(ref, client_for, monkeypatch):
     syllabus, version = await _uploaded(ref, client_for)
     lead = client_for(ref["users"]["shalkar"])

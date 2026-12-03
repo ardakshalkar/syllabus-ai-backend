@@ -49,6 +49,7 @@ from app.models import (
 from app.services import (
     check_mode,
     drive_catalog,
+    passport_matrix,
     program_links,
     run_live,
     run_progress,
@@ -225,8 +226,14 @@ async def reusable_run(
     found = await program_links.candidates(session, course)
     basis = found.basis.value if found.basis else None
     program_ids = sorted(str(p.id) for p in found.programs)
+    now = program_links.fingerprint(found.programs)
+    # A check from before fingerprints is taken as it was, unless an outcome there now comes from a passport:
+    # those changed for certain when the passports were imported.
+    from_passport = any(p.outcomes_source == "passport" for p in found.programs)
     for run in same_file:
-        if run.program_basis == basis and sorted(run.program_ids or []) == program_ids:
+        if run.program_basis != basis or sorted(run.program_ids or []) != program_ids:
+            continue
+        if run.program_fingerprint == now or (run.program_fingerprint is None and not from_passport):
             return run
     return None
 
@@ -265,6 +272,7 @@ class ProgramContext:
 
     basis: ProgramBasis | None = None
     program_ids: list[str] = field(default_factory=list)
+    fingerprint: str | None = None  # program_links.fingerprint of the programs
     context: dict[str, str] = field(
         default_factory=dict
     )  # for criteria 3.2 and 3.4, when the program is known
@@ -273,6 +281,8 @@ class ProgramContext:
     outcome_ids: dict[tuple[str, int], uuid.UUID] = field(
         default_factory=dict
     )  # (program code, number) -> id
+    # The outcomes each program's passport matrix assigns to the course, where it is found there for sure.
+    matrix: list[passport_matrix.MatrixRow] = field(default_factory=list)
 
 
 def _codes(programs: list[Program], most: int = 4) -> str:
@@ -297,7 +307,11 @@ async def program_context(
             found = await program_links.candidates(session, course)
         else:
             found = await program_links.candidates(session, course, text=content.raw_text)
-        out = ProgramContext(basis=found.basis, program_ids=[str(p.id) for p in found.programs])
+        out = ProgramContext(
+            basis=found.basis,
+            program_ids=[str(p.id) for p in found.programs],
+            fingerprint=program_links.fingerprint(found.programs),
+        )
         for p in found.programs:
             assert p.code is not None
             out.programs.append(
@@ -309,6 +323,13 @@ async def program_context(
         legacy = await session.scalar(sa.select(Program.passport_text).where(Program.id == course.program_id))
         if found.graded:
             out.context[PASSPORT] = program_links.passport(found.programs, language)
+            # The passport's achievability matrix: which of those outcomes this course is to serve.
+            header = study_plans.syllabus_header(content.raw_text)
+            names = passport_matrix.course_names(course, header.title if header else None)
+            for p in found.programs:
+                if row := passport_matrix.assigned(p, names):
+                    out.matrix.append(row)
+                    out.context[PASSPORT] += "\n\n" + passport_matrix.context_line(row)
         elif legacy:
             out.context[PASSPORT] = legacy  # a passport pasted on the course's program by hand
         elif found.programs:
@@ -649,6 +670,7 @@ async def _complete(
         if programs is not None:
             run.program_basis = programs.basis.value if programs.basis else None
             run.program_ids = programs.program_ids
+            run.program_fingerprint = programs.fingerprint
             session.add_all(
                 OutcomeLink(
                     run_id=run_id,
@@ -665,6 +687,7 @@ async def _complete(
             run.reused_from_id = reused_from.id
             run.program_basis = reused_from.program_basis
             run.program_ids = reused_from.program_ids
+            run.program_fingerprint = reused_from.program_fingerprint
             earlier = await session.scalars(
                 sa.select(OutcomeLink).where(OutcomeLink.run_id == reused_from.id)
             )

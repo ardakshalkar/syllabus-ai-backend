@@ -28,7 +28,12 @@ class SemesterCourse(UUIDPk, CreatedAt, Base):
     names: Mapped[dict | None] = mapped_column(sa.JSON)  # {"ru": ..., "kk": ..., "en": ...}, for matching
     credits: Mapped[float | None] = mapped_column(sa.Float)
     retake: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
-    source: Mapped[str] = mapped_column(sa.String(10), default="web")  # web | mcp | file | plan | api
+    source: Mapped[str] = mapped_column(sa.String(10), default="web")  # web | mcp | file | plan | api | copy
+    # Who teaches it, as narxoz.kz addresses, lowercased; the first leads. Optional: an empty list is fine, and the
+    # professor is then only known from the syllabus. It decides what the professor sees, never what they may do.
+    teachers: Mapped[list[str]] = mapped_column(sa.JSON, default=list, server_default="[]")
+    # False for a row copied from the previous semester until the School confirms it (or edits it).
+    confirmed: Mapped[bool] = mapped_column(default=True, server_default=sa.true())
     created_by: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("users.id", ondelete="SET NULL"))
     updated_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 

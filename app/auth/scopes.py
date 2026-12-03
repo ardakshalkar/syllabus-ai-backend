@@ -77,6 +77,7 @@ READ: dict[tuple[str, str], str] = {
     ("GET", "/course-list"): "get_semester_course_list",
     ("GET", "/course-list/plan-draft"): "get_course_list_plan_draft",
     ("POST", "/course-list/csv"): "preview_course_list_file",  # only checks the rows
+    ("GET", "/course-list/mine"): "get_my_semester_courses",
 }
 
 WRITE: dict[tuple[str, str], str] = {
@@ -110,6 +111,7 @@ WRITE: dict[tuple[str, str], str] = {
     ("PUT", "/course-list/courses/{course_id}/syllabi"): "link_syllabus_to_semester_course",
     ("DELETE", "/course-list/courses/{course_id}/syllabi/{syllabus_id}"): "forget_semester_course_link",
     ("PUT", "/course-list/csv"): "apply_course_list_file",
+    ("POST", "/course-list/confirm"): "confirm_semester_courses",
     (
         "POST",
         "/versions/{version_id}/external-check",

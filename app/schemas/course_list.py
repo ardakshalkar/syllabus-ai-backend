@@ -1,11 +1,14 @@
 """The course list of a semester (services/course_list.py)."""
 
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, StringConstraints
 
 from app.schemas.common import Schema
+
+# Teachers' addresses, the lead first. None leaves them as they are; [] removes them.
+Teachers = list[Annotated[str, StringConstraints(strip_whitespace=True, max_length=254)]] | None
 
 
 class ListSyllabus(Schema):
@@ -17,6 +20,13 @@ class ListSyllabus(Schema):
     program_ids: list[uuid.UUID] = []  # the real programs its course is linked to
 
 
+class ListTeacher(Schema):
+    email: str
+    name: str | None = (
+        None  # None: nobody has an account with this address yet (one is made at first sign-in)
+    )
+
+
 class ListCourse(Schema):
     id: uuid.UUID
     program_id: uuid.UUID
@@ -26,6 +36,8 @@ class ListCourse(Schema):
     credits: float | None
     retake: bool
     source: str
+    teachers: list[ListTeacher] = []  # optional; the first leads
+    confirmed: bool = True  # false: copied from the previous semester, not yet confirmed by the School
     syllabi: list[ListSyllabus] = []
 
 
@@ -71,6 +83,7 @@ class CourseIn(Schema):
     names: dict[str, str] | None = None
     credits: float | None = Field(default=None, ge=0, le=60)
     retake: bool = False
+    teachers: Teachers = None
 
 
 class CoursePatch(Schema):
@@ -78,6 +91,8 @@ class CoursePatch(Schema):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     credits: float | None = Field(default=None, ge=0, le=60)
     retake: bool | None = None
+    teachers: Teachers = None
+    confirmed: bool | None = None
 
 
 class RowIn(Schema):
@@ -87,6 +102,38 @@ class RowIn(Schema):
     names: dict[str, str] | None = None
     credits: float | None = Field(default=None, ge=0, le=60)
     retake: bool = False
+    teachers: Teachers = None
+
+
+class ConfirmIn(Schema):
+    """Confirm the copied courses of one program, or of every program of a School this person may change."""
+
+    semester: str = Field(min_length=1, max_length=40)
+    program_id: uuid.UUID | None = None
+    school_id: uuid.UUID | None = None
+
+
+class MyFolder(Schema):
+    path: str
+    link: str | None = None
+
+
+class MyCourse(Schema):
+    """A course of the list that names this person as a teacher (GET /course-list/mine)."""
+
+    id: uuid.UUID
+    semester: str
+    code: str | None
+    title: str
+    program_id: uuid.UUID
+    program_name: str
+    school_id: uuid.UUID
+    school_name: str
+    intake_mode: str  # drive: the syllabus goes into the School's Drive folder; upload: in the app
+    leads: bool  # the first teacher named
+    teachers: list[ListTeacher] = []
+    syllabi: list[ListSyllabus] = []
+    folders: list[MyFolder] = []
 
 
 class RowsIn(Schema):
@@ -102,8 +149,9 @@ class FileIn(Schema):
     school_id: uuid.UUID
     csv: str = Field(
         description=(
-            "rows of `program,code,title,credits,retake` separated by commas, semicolons or tabs; the first row "
-            "names the columns. For every program in the file, the file is its whole list: a course not in it is removed"
+            "rows of `program,code,title,credits,retake,teacher` separated by commas, semicolons or tabs; the first "
+            "row names the columns. `teacher` is optional: narxoz.kz addresses, several separated by spaces, the lead "
+            "first. For every program in the file, the file is its whole list: a course not in it is removed"
         ),
         max_length=500_000,
     )
@@ -117,6 +165,7 @@ class FileRow(Schema):
     title: str | None = None
     credits: float | None = None
     retake: bool = False
+    teachers: list[str] | None = None  # None: the file has no teacher column
     action: Literal["add", "update", "same", "error"]
     error: str | None = None
 

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column
@@ -20,3 +20,6 @@ class Semester(UUIDPk, CreatedAt, Base):
     starts_on: Mapped[date | None] = mapped_column(sa.Date)
     ends_on: Mapped[date | None] = mapped_column(sa.Date)
     is_current: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
+    # draft: being prepared by the Provost Office, seen only by them; open: Schools collect; closed: read only.
+    status: Mapped[str] = mapped_column(sa.String(10), default="open", server_default="open")
+    opened_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))

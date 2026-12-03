@@ -536,6 +536,7 @@ async def create_folder(school_id: uuid.UUID, body: FolderIn, principal: Current
     if await session.get(School, school_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "School not found")
     await ensure_intake(session, school_id, IntakeMode.drive)
+    await course_list.ensure_writable(session, body.semester)
     folder = UploadFolder(
         school_id=school_id,
         path=body.path.strip(),
@@ -632,6 +633,7 @@ async def update_folder(folder_id: uuid.UUID, body: FolderPatch, principal: Curr
     if folder is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
     ensure_can_manage(principal, folder.school_id)
+    await course_list.ensure_writable(session, folder.semester)
     # Sending null for drive_folder_id disconnects the folder; other fields ignore null.
     if "drive_folder_id" in body.model_fields_set:
         folder.drive_folder_id = await _checked_drive_folder(body.drive_folder_id)

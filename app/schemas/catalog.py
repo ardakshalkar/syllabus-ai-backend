@@ -94,6 +94,11 @@ class ProgramOut(Schema):
     imported_at: datetime | None = None
     # Set when the outcomes were corrected by hand; an import leaves them as they are.
     outcomes_edited_at: datetime | None = None
+    # Where the outcomes and goal come from: "site" (narxoz.edu.kz) or "passport" (the program passport, which wins).
+    outcomes_source: str = "site"
+    # The edition of the program passport in force, when there is one.
+    passport_year: int | None = None
+    passport_file: str | None = None
 
     @classmethod
     def of(cls, program) -> "ProgramOut":
@@ -113,6 +118,9 @@ class ProgramOut(Schema):
             outcome_count=len(program.outcomes),
             imported_at=program.imported_at,
             outcomes_edited_at=program.outcomes_edited_at,
+            outcomes_source=program.outcomes_source or "site",
+            passport_year=passport.year if (passport := program.current_passport) else None,
+            passport_file=passport.filename if passport else None,
         )
 
 

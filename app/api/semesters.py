@@ -1,6 +1,13 @@
-"""Semesters: everyone reads the list; the Provost Office and the system administrator keep it."""
+"""Semesters: everyone reads the list; the Provost Office and the system administrator keep it.
+
+Opening a semester: the Provost Office (or an administrator) adds it, as a draft or open at once, and may copy the
+previous semester's course lists (with teachers, each to be confirmed by its School) and the names of its Drive
+folders into it.
+A draft is seen only by those who keep semesters; a closed semester's course list can no longer be changed.
+"""
 
 import uuid
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from fastapi import APIRouter, HTTPException, Response, status
@@ -8,8 +15,17 @@ from fastapi import APIRouter, HTTPException, Response, status
 from app.auth.rbac import Principal, forbidden
 from app.deps import CurrentUser, DbSession
 from app.enums import Role
-from app.models import CheckSession, Semester, Syllabus, UploadFolder
-from app.schemas.semester import SemesterIn, SemesterOut, SemesterPatch
+from app.models import CheckSession, Program, RoleAssignment, School, Semester, Syllabus, UploadFolder
+from app.schemas.semester import (
+    CopyIn,
+    CopyOut,
+    ReadinessItem,
+    ReadinessOut,
+    SemesterIn,
+    SemesterOut,
+    SemesterPatch,
+)
+from app.services import course_list
 
 router = APIRouter(tags=["semesters"])
 
@@ -43,14 +59,14 @@ async def _make_current(session: DbSession, semester: Semester) -> None:
 
 @router.get("/semesters", response_model=list[SemesterOut])
 async def list_semesters(principal: CurrentUser, session: DbSession) -> list[SemesterOut]:
-    """Latest first by start date; undated semesters after, the current one first among them."""
-    rows = (
-        await session.scalars(
-            sa.select(Semester).order_by(
-                Semester.starts_on.desc().nulls_last(), Semester.is_current.desc(), Semester.name
-            )
-        )
-    ).all()
+    """Latest first by start date; undated semesters after, the current one first among them. Drafts only for
+    those who keep semesters."""
+    query = sa.select(Semester).order_by(
+        Semester.starts_on.desc().nulls_last(), Semester.is_current.desc(), Semester.name
+    )
+    if not principal.has(Role.provost, Role.admin):
+        query = query.where(Semester.status != "draft")
+    rows = (await session.scalars(query)).all()
     used = await _in_use(session)
     return [_out(s, used) for s in rows]
 
@@ -60,7 +76,13 @@ async def create_semester(body: SemesterIn, principal: CurrentUser, session: DbS
     _ensure_keeps_semesters(principal)
     if await session.scalar(sa.select(Semester.id).where(sa.func.lower(Semester.name) == body.name.lower())):
         raise HTTPException(status.HTTP_409_CONFLICT, f"The semester {body.name} already exists")
-    semester = Semester(name=body.name, starts_on=body.starts_on, ends_on=body.ends_on)
+    semester = Semester(
+        name=body.name,
+        starts_on=body.starts_on,
+        ends_on=body.ends_on,
+        status=body.status,
+        opened_at=datetime.now(UTC) if body.status == "open" else None,
+    )
     session.add(semester)
     await session.flush()
     if body.is_current:
@@ -84,6 +106,18 @@ async def update_semester(
         semester.ends_on = body.ends_on
     if semester.starts_on and semester.ends_on and semester.ends_on < semester.starts_on:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The semester must end after it starts")
+    if body.status and body.status != semester.status:
+        if body.status == "draft" and semester.status != "draft":
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, "An opened semester cannot go back to draft"
+            )
+        if body.status == "open" and semester.opened_at is None:
+            semester.opened_at = datetime.now(UTC)
+        semester.status = body.status
+    if body.is_current and semester.status == "draft":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "A draft semester cannot be the current one; open it first"
+        )
     if body.is_current:
         await _make_current(session, semester)
     elif body.is_current is False and semester.is_current:
@@ -112,3 +146,70 @@ async def delete_semester(semester_id: uuid.UUID, principal: CurrentUser, sessio
     await session.delete(semester)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/semesters/{semester_id}/copy", response_model=CopyOut)
+async def copy_into_semester(
+    semester_id: uuid.UUID, body: CopyIn, principal: CurrentUser, session: DbSession
+) -> CopyOut:
+    """Copy an earlier semester's course lists (with teachers, unconfirmed) and, if asked, its Drive folders (names
+    only, no links).
+    What this semester already has is kept, so running it twice adds nothing the second time."""
+    _ensure_keeps_semesters(principal)
+    semester = await session.get(Semester, semester_id)
+    if semester is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Semester not found")
+    if semester.status == "closed":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{semester.name} is closed")
+    source = await session.scalar(sa.select(Semester.name).where(Semester.name == body.from_semester))
+    if source is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No semester named {body.from_semester}")
+    if source == semester.name:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Copy from another semester")
+    courses, folders = await course_list.copy_forward(
+        session, source, semester.name, courses=body.courses, folders=body.folders, user_id=principal.id
+    )
+    await session.commit()
+    return CopyOut(courses=courses, folders=folders)
+
+
+@router.get("/semesters/readiness", response_model=ReadinessOut)
+async def readiness(principal: CurrentUser, session: DbSession) -> ReadinessOut:
+    """Before opening a semester: Schools with nobody to administer them and programs without a Head. Only warnings.
+    A School's placeholder program (no code) is not counted."""
+    _ensure_keeps_semesters(principal)
+    schools = {s.id: s for s in await session.scalars(sa.select(School).order_by(School.name))}
+    admins = set(
+        await session.scalars(
+            sa.select(RoleAssignment.school_id).where(
+                RoleAssignment.role == Role.school_admin, RoleAssignment.school_id.is_not(None)
+            )
+        )
+    )
+    heads = set(
+        await session.scalars(
+            sa.select(RoleAssignment.program_id).where(
+                RoleAssignment.role == Role.program_head, RoleAssignment.program_id.is_not(None)
+            )
+        )
+    )
+    out = ReadinessOut()
+    for school in schools.values():
+        if school.id not in admins:
+            out.items.append(
+                ReadinessItem(kind="school_without_admin", school_id=school.id, school_name=school.name)
+            )
+    for program in await session.scalars(
+        sa.select(Program).where(Program.code.is_not(None)).order_by(Program.code)
+    ):
+        if program.id not in heads and program.school_id in schools:
+            out.items.append(
+                ReadinessItem(
+                    kind="program_without_head",
+                    school_id=program.school_id,
+                    school_name=schools[program.school_id].name,
+                    program_id=program.id,
+                    program_name=f"{program.code} {program.name}",
+                )
+            )
+    return out
