@@ -19,6 +19,9 @@ class SemesterOut(Schema):
     opened_at: datetime | None = None
     # Syllabi, Drive folders and checking sessions that name this semester; one in use cannot be deleted.
     in_use: int = 0
+    # Syllabi counted in this semester (not left out by a School) and how many of them the AI has checked.
+    syllabi_total: int = 0
+    syllabi_checked: int = 0
 
 
 class SemesterIn(Schema):

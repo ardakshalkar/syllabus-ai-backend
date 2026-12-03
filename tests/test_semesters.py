@@ -49,3 +49,12 @@ async def test_only_an_unused_semester_can_be_deleted(ref, client_for):
     spare = (await provost.post("/semesters", json={"name": "Summer 2027"})).json()
     assert (await provost.delete(f"/semesters/{spare['id']}")).status_code == 204
     assert "Summer 2027" not in {s["name"] for s in (await provost.get("/semesters")).json()}
+
+
+async def test_semester_reports_how_many_syllabi_are_checked(ref, client_for):
+    provost = client_for(ref["users"]["provost"])
+    new = (await provost.post("/semesters", json={"name": "Spring 2027"})).json()
+    assert new["syllabi_total"] == 0 and new["syllabi_checked"] == 0
+    listed = {s["name"]: s for s in (await provost.get("/semesters")).json()}
+    assert listed["Spring 2027"]["syllabi_total"] == 0
+    assert all(0 <= s["syllabi_checked"] <= s["syllabi_total"] for s in listed.values())
