@@ -26,20 +26,25 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from fastapi import HTTPException, status
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.rbac import Principal, forbidden, manages_school
+from app.enums import FolderStatus
 from app.models import (
     Course,
     CourseProgram,
     PlanStatus,
     Program,
     School,
+    Semester,
     SemesterCourse,
     SemesterCourseLink,
     StudyPlan,
     Syllabus,
     SyllabusVersion,
+    UploadFolder,
+    User,
 )
 from app.schemas import course_list as out
 from app.services.catalog_edit import record
@@ -69,6 +74,15 @@ async def visible_schools(session: AsyncSession, principal: Principal) -> set[uu
             await session.scalars(sa.select(Program.school_id).where(Program.id.in_(principal.program_ids)))
         )
     return ids
+
+
+async def ensure_writable(session: AsyncSession, semester: str) -> None:
+    """A closed semester's list is kept as it was; nothing changes it."""
+    state = await session.scalar(sa.select(Semester.status).where(Semester.name == semester))
+    if state == "closed":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"{semester} is closed; its course list cannot be changed"
+        )
 
 
 async def program_for_edit(session: AsyncSession, principal: Principal, program_id: uuid.UUID) -> Program:
@@ -193,6 +207,88 @@ def _how(row: SemesterCourse, names: set[str], f: Found) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- teachers
+
+_EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+
+
+def emails(values: list[str] | str | None) -> tuple[list[str], list[str]]:
+    """The addresses in `values` (a list, or one cell with several separated by spaces, commas or semicolons),
+    lowercased, each once, in order; and the pieces that are not an address."""
+    if values is None:
+        return [], []
+    pieces = (
+        re.split(r"[\s,;]+", values)
+        if isinstance(values, str)
+        else [p for v in values for p in re.split(r"[\s,;]+", v or "")]
+    )
+    good: list[str] = []
+    bad: list[str] = []
+    for piece in pieces:
+        piece = piece.strip().strip("<>").casefold()
+        if not piece:
+            continue
+        if _EMAIL.match(piece):
+            if piece not in good:
+                good.append(piece)
+        else:
+            bad.append(piece)
+    return good, bad
+
+
+def clean_teachers(values: list[str] | None) -> list[str] | None:
+    """For an API body: None stays None (leave them as they are); an address that is not one is a 422."""
+    if values is None:
+        return None
+    good, bad = emails(values)
+    if bad:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not an email address: {bad[0]}")
+    return good
+
+
+async def _names_of(session: AsyncSession, addresses: set[str]) -> dict[str, str]:
+    """The account name for each address that has an account."""
+    if not addresses:
+        return {}
+    rows = await session.execute(
+        sa.select(sa.func.lower(User.email), User.name).where(sa.func.lower(User.email).in_(addresses))
+    )
+    return {email: name for email, name in rows.tuples()}
+
+
+def _teachers(row: SemesterCourse, names: dict[str, str]) -> list[out.ListTeacher]:
+    return [out.ListTeacher(email=e, name=names.get(e)) for e in row.teachers or []]
+
+
+def course_out(row: SemesterCourse, names: dict[str, str], syllabi: list[out.ListSyllabus] | None = None):
+    return out.ListCourse(
+        id=row.id,
+        program_id=row.program_id,
+        code=row.code,
+        title=row.title,
+        names=row.names or {},
+        credits=row.credits,
+        retake=row.retake,
+        source=row.source,
+        teachers=_teachers(row, names),
+        confirmed=row.confirmed,
+        syllabi=syllabi or [],
+    )
+
+
+async def course_out_one(session: AsyncSession, row: SemesterCourse) -> out.ListCourse:
+    return course_out(row, await _names_of(session, set(row.teachers or [])))
+
+
+async def teaches_listed(session: AsyncSession, email: str) -> bool:
+    """Whether some course list names this address as a teacher (so its owner may get an account on sign-in)."""
+    email = email.casefold()
+    found = await session.scalar(
+        sa.select(SemesterCourse.id).where(sa.cast(SemesterCourse.teachers, JSONB).contains([email])).limit(1)
+    )
+    return found is not None
+
+
 # ---------------------------------------------------------------- the list
 
 
@@ -252,6 +348,7 @@ async def build(
         ).tuples():
             links[(cid, sid)] = linked
     found = await _found(session, semester, headers=bool(rows))
+    teacher_names = await _names_of(session, {e for r in rows for e in r.teachers or []})
 
     matched: dict[uuid.UUID, list[out.ListSyllabus]] = defaultdict(list)  # row id -> its syllabi
     used: set[uuid.UUID] = set()
@@ -287,20 +384,7 @@ async def build(
                 name=p.name,
                 loaded=bool(prog_rows),
                 can_edit=can_edit(principal, p),
-                courses=[
-                    out.ListCourse(
-                        id=r.id,
-                        program_id=r.program_id,
-                        code=r.code,
-                        title=r.title,
-                        names=r.names or {},
-                        credits=r.credits,
-                        retake=r.retake,
-                        source=r.source,
-                        syllabi=matched.get(r.id, []),
-                    )
-                    for r in prog_rows
-                ],
+                courses=[course_out(r, teacher_names, matched.get(r.id, [])) for r in prog_rows],
             )
         for f in found:
             if f.school_id != school.id or f.id in used:
@@ -358,8 +442,10 @@ async def upsert(
     source: str,
     user_id: uuid.UUID,
     channel: str,
+    teachers: list[str] | None = None,
 ) -> tuple[SemesterCourse, str]:
-    """Add a course to the program's list, or update the one with the same code (or title). Returns (row, action)."""
+    """Add a course to the program's list, or update the one with the same code (or title). Returns (row, action).
+    `teachers` None leaves a course's teachers as they are. A person's change also confirms a copied course."""
     code, title = _clean(code), _clean(title) or ""
     key = course_key(code, title)
     row = await session.scalar(
@@ -380,6 +466,8 @@ async def upsert(
             credits=credits,
             retake=retake,
             source=source,
+            teachers=teachers or [],
+            confirmed=True,
             created_by=user_id,
         )
         session.add(row)
@@ -395,7 +483,15 @@ async def upsert(
         )
         return row, "add"
     changes = {}
-    for attr, value in (("code", code), ("title", title), ("credits", credits), ("retake", retake)):
+    fields: list[tuple[str, object]] = [
+        ("code", code),
+        ("title", title),
+        ("credits", credits),
+        ("retake", retake),
+    ]
+    if teachers is not None:
+        fields.append(("teachers", teachers))
+    for attr, value in fields:
         if getattr(row, attr) != value:
             changes[attr] = [getattr(row, attr), value]
             setattr(row, attr, value)
@@ -403,6 +499,7 @@ async def upsert(
         row.names = names
     if not changes:
         return row, "same"
+    row.confirmed = True
     row.updated_at = datetime.now(UTC)
     record(
         session,
@@ -421,6 +518,9 @@ async def patch(
     session: AsyncSession, row: SemesterCourse, program: Program, body, *, user_id: uuid.UUID, channel: str
 ) -> SemesterCourse:
     data = body.model_dump(exclude_unset=True)
+    confirm = data.pop("confirmed", None)
+    if "teachers" in data:
+        data["teachers"] = clean_teachers(data["teachers"]) or []
     changes = {}
     for attr, value in data.items():
         if attr in ("code", "title"):
@@ -430,6 +530,11 @@ async def patch(
         if getattr(row, attr) != value:
             changes[attr] = [getattr(row, attr), value]
             setattr(row, attr, value)
+    # Editing a copied course confirms it; `confirmed` sets it either way.
+    confirmed = confirm if confirm is not None else (True if changes else row.confirmed)
+    if confirmed != row.confirmed:
+        changes["confirmed"] = [row.confirmed, confirmed]
+        row.confirmed = confirmed
     if not changes:
         return row
     key = course_key(row.code, row.title)
@@ -472,6 +577,212 @@ async def remove(
         summary=f"{row.semester}: removed {_describe(row)}",
     )
     await session.delete(row)
+
+
+async def confirm(
+    session: AsyncSession,
+    principal: Principal,
+    semester: str,
+    *,
+    program_id: uuid.UUID | None,
+    school_id: uuid.UUID | None,
+    channel: str,
+) -> int:
+    """Confirm the courses copied from the previous semester: of one program, or of every program of a School this
+    person may change. Returns how many were confirmed."""
+    if program_id:
+        programs = [await program_for_edit(session, principal, program_id)]
+    elif school_id:
+        programs = [
+            p
+            for p in await session.scalars(sa.select(Program).where(Program.school_id == school_id))
+            if can_edit(principal, p)
+        ]
+        if not programs:
+            raise forbidden("You cannot change this School's course list")
+    else:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Name a program or a School")
+    total = 0
+    for program in programs:
+        rows = list(
+            await session.scalars(
+                sa.select(SemesterCourse).where(
+                    SemesterCourse.semester == semester,
+                    SemesterCourse.program_id == program.id,
+                    SemesterCourse.confirmed.is_(False),
+                )
+            )
+        )
+        for row in rows:
+            row.confirmed = True
+            row.updated_at = datetime.now(UTC)
+        if rows:
+            total += len(rows)
+            record(
+                session,
+                user_id=principal.id,
+                channel=channel,
+                program=program,
+                entity=ENTITY,
+                action="edit",
+                summary=f"{semester}: confirmed {len(rows)} courses copied from the previous semester",
+            )
+    return total
+
+
+async def mine(session: AsyncSession, principal: Principal, semester: str) -> list[out.MyCourse]:
+    """The confirmed courses of the semester's list that name this person as a teacher, with their syllabi.
+
+    Only for reading: what a professor may do with a course still comes from Course and the roles."""
+    email = (principal.user.email or "").casefold()
+    if not email:
+        return []
+    rows = list(
+        await session.scalars(
+            sa.select(SemesterCourse)
+            .where(
+                SemesterCourse.semester == semester,
+                SemesterCourse.confirmed.is_(True),
+                sa.cast(SemesterCourse.teachers, JSONB).contains([email]),
+            )
+            .order_by(SemesterCourse.title)
+        )
+    )
+    if not rows:
+        return []
+    programs = {
+        p.id: p
+        for p in await session.scalars(sa.select(Program).where(Program.id.in_({r.program_id for r in rows})))
+    }
+    schools = {
+        s.id: s
+        for s in await session.scalars(
+            sa.select(School).where(School.id.in_({p.school_id for p in programs.values()}))
+        )
+    }
+    folders: dict[uuid.UUID, list[out.MyFolder]] = defaultdict(list)
+    for folder in await session.scalars(
+        sa.select(UploadFolder)
+        .where(UploadFolder.semester == semester, UploadFolder.school_id.in_(schools))
+        .order_by(UploadFolder.path)
+    ):
+        link_ = (
+            f"https://drive.google.com/drive/folders/{folder.drive_folder_id}"
+            if folder.drive_folder_id
+            else None
+        )
+        folders[folder.school_id].append(out.MyFolder(path=folder.path, link=link_))
+
+    found = await _found(session, semester)
+    names = await _names_of(session, {e for r in rows for e in r.teachers or []})
+    links: dict[tuple[uuid.UUID, uuid.UUID], bool] = {
+        (cid, sid): linked
+        for cid, sid, linked in (
+            await session.execute(
+                sa.select(
+                    SemesterCourseLink.semester_course_id,
+                    SemesterCourseLink.syllabus_id,
+                    SemesterCourseLink.linked,
+                ).where(SemesterCourseLink.semester_course_id.in_([r.id for r in rows]))
+            )
+        ).tuples()
+    }
+    result = []
+    for row in rows:
+        program = programs[row.program_id]
+        school = schools[program.school_id]
+        row_names = _row_names(row)
+        syllabi = []
+        for f in found:
+            word = links.get((row.id, f.id))
+            how = "linked" if word else None if word is False else _how(row, row_names, f)
+            if how:
+                syllabi.append(f.entry(how))
+        result.append(
+            out.MyCourse(
+                id=row.id,
+                semester=semester,
+                code=row.code,
+                title=row.title,
+                program_id=program.id,
+                program_name=program.name,
+                school_id=school.id,
+                school_name=school.name,
+                intake_mode=school.intake_mode or "drive",
+                leads=bool(row.teachers) and row.teachers[0] == email,
+                teachers=_teachers(row, names),
+                syllabi=syllabi,
+                folders=folders.get(school.id, []),
+            )
+        )
+    return result
+
+
+async def copy_forward(
+    session: AsyncSession, source: str, target: str, *, courses: bool, folders: bool, user_id: uuid.UUID
+) -> tuple[int, int]:
+    """Copy the course lists (with their teachers, to be confirmed) and, if asked, the Drive folders (their names, not
+    their links) of the `source` semester into `target`. What `target` already has is kept, so running it again adds
+    nothing. Links between syllabi and courses belong to one semester and are never copied. Returns (courses, folders)."""
+    n_courses = n_folders = 0
+    if courses:
+        have = set(
+            (
+                await session.execute(
+                    sa.select(SemesterCourse.program_id, SemesterCourse.course_key).where(
+                        SemesterCourse.semester == target
+                    )
+                )
+            ).tuples()
+        )
+        for r in await session.scalars(sa.select(SemesterCourse).where(SemesterCourse.semester == source)):
+            if (r.program_id, r.course_key) in have:
+                continue
+            session.add(
+                SemesterCourse(
+                    semester=target,
+                    program_id=r.program_id,
+                    course_key=r.course_key,
+                    code=r.code,
+                    title=r.title,
+                    names=r.names,
+                    credits=r.credits,
+                    retake=r.retake,
+                    teachers=list(r.teachers or []),
+                    confirmed=False,
+                    source="copy",
+                    created_by=user_id,
+                )
+            )
+            n_courses += 1
+    if folders:
+        have_f = set(
+            (
+                await session.execute(
+                    sa.select(UploadFolder.school_id, UploadFolder.path).where(
+                        UploadFolder.semester == target
+                    )
+                )
+            ).tuples()
+        )
+        for f in await session.scalars(sa.select(UploadFolder).where(UploadFolder.semester == source)):
+            path = f.path.replace(source, target)
+            if (f.school_id, path) in have_f:
+                continue
+            # The name only, never the Drive link: the old folder holds last semester's files, which a sync would
+            # read into this semester. The School pastes the new folder's link.
+            session.add(
+                UploadFolder(
+                    school_id=f.school_id,
+                    path=path,
+                    semester=target,
+                    drive_folder_id=None,
+                    status=FolderStatus.not_started,
+                )
+            )
+            n_folders += 1
+    await session.flush()
+    return n_courses, n_folders
 
 
 async def link(
@@ -542,6 +853,19 @@ _COLUMNS = {
     },
     "credits": {"credits", "credit", "кредиты", "кредит", "ects"},
     "retake": {"retake", "ретейк", "повтор", "повторный", "қайта"},
+    "teacher": {
+        "teacher",
+        "teachers",
+        "lecturer",
+        "instructor",
+        "email",
+        "e-mail",
+        "преподаватель",
+        "преподаватели",
+        "лектор",
+        "оқытушы",
+        "оқытушылар",
+    },
 }
 _YES = {"1", "yes", "y", "true", "да", "д", "иә", "+", "x", "х", "retake", "ретейк"}
 
@@ -612,6 +936,9 @@ async def file_preview(
         )
         item.retake = (raw.get("retake") or "").strip().casefold() in _YES
         item.credits, ok = _credits(raw.get("credits"))
+        bad_teacher: list[str] = []
+        if "teacher" in raw:  # the file has the column; an empty cell means nobody is named
+            item.teachers, bad_teacher = emails(raw["teacher"])
         program = (
             by_code.get(normalize_code(name)) or by_name.get(normalize_name(name))
             if name
@@ -623,6 +950,8 @@ async def file_preview(
             item.error = "no title"
         elif not ok:
             item.error = "credits"
+        elif bad_teacher:
+            item.error = "teacher"
         elif not can_edit(principal, program):
             item.error = "not your program"
         if item.error:
@@ -650,11 +979,16 @@ async def file_preview(
         if current is None:
             item.action = "add"
             preview.added += 1
-        elif (current.code, current.title, current.credits, current.retake) == (
-            item.code,
-            item.title,
-            item.credits,
-            item.retake,
+        elif (
+            current.confirmed
+            and (current.code, current.title, current.credits, current.retake)
+            == (
+                item.code,
+                item.title,
+                item.credits,
+                item.retake,
+            )
+            and (item.teachers is None or item.teachers == (current.teachers or []))
         ):
             item.action = "same"
             preview.same += 1
@@ -697,6 +1031,7 @@ async def file_apply(
                 credits=item.credits,
                 retake=item.retake,
                 source="file",
+                teachers=item.teachers,
                 user_id=principal.id,
                 channel=channel,
             )

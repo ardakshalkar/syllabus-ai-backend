@@ -536,6 +536,7 @@ async def create_folder(school_id: uuid.UUID, body: FolderIn, principal: Current
     if await session.get(School, school_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "School not found")
     await ensure_intake(session, school_id, IntakeMode.drive)
+    await course_list.ensure_writable(session, body.semester)
     folder = UploadFolder(
         school_id=school_id,
         path=body.path.strip(),

@@ -11,7 +11,7 @@ from app.config import get_settings
 from app.deps import DbSession
 from app.enums import Role
 from app.models import User
-from app.services import syllabus_authors, users
+from app.services import course_list, syllabus_authors, users
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -64,9 +64,12 @@ async def _user_for(session, account: google.GoogleAccount) -> User | None:
             return None
         if user is not None:
             user.external_id = account.sub
-    if user is None and await syllabus_authors.waiting_for(session, account.email):
-        # A professor a Drive syllabus names by their address, signing in for the first time: the Workspace
-        # account is already verified to be of this domain, so they get an account to reach their syllabus.
+    if user is None and (
+        await syllabus_authors.waiting_for(session, account.email)
+        or await course_list.teaches_listed(session, account.email)
+    ):
+        # A professor a Drive syllabus or a School's course list names by their address, signing in for the first
+        # time: the Workspace account is already verified to be of this domain, so they get an account.
         user, _ = await users.add_user(session, account.email, Role.professor, name=account.name)
         user.external_id = account.sub
     if user is not None and account.name and user.name == user.email:
