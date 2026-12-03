@@ -30,6 +30,8 @@ async def test_a_draft_is_prepared_copied_into_then_opened(ref, client_for):
     admin = client_for(ref["users"]["admin.digital"])
     shalkar = client_for(ref["users"]["shalkar"])
     cs = await _cs(admin, ref)
+    # The reference data has no semester rows; the semester copied from has to exist.
+    assert (await provost.post("/semesters", json={"name": FALL})).status_code == 201
 
     added = await admin.post(
         "/course-list/courses",
