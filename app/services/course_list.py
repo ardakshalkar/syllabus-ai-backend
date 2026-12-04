@@ -36,6 +36,8 @@ from app.models import (
     CourseProgram,
     PlanStatus,
     Program,
+    ProgramDiscipline,
+    ProgramPassport,
     School,
     Semester,
     SemesterCourse,
@@ -366,6 +368,7 @@ async def build(
     for row in rows:
         rows_by_program[row.program_id].append(row)
 
+    sources = await draft_sources(session, [p for ps in programs_by_school.values() for p in ps])
     for school in schools:
         shown = _shown_programs(programs_by_school.get(school.id, []), set(rows_by_program))
         has_list = any(rows_by_program.get(p.id) for p in shown)
@@ -384,6 +387,7 @@ async def build(
                 name=p.name,
                 loaded=bool(prog_rows),
                 can_edit=can_edit(principal, p),
+                draft=sources.get(p.id),
                 courses=[course_out(r, teacher_names, matched.get(r.id, [])) for r in prog_rows],
             )
         for f in found:
@@ -1043,13 +1047,124 @@ async def file_apply(
 # ---------------------------------------------------------------- a draft from the study plans
 
 
+async def draft_sources(session: AsyncSession, programs: list[Program]) -> dict[uuid.UUID, str]:
+    """For each program, where `plan_draft` takes its courses from: "plan", "passport", or nothing (left out)."""
+    planned = (
+        (
+            await session.execute(
+                sa.select(StudyPlan.program_id, StudyPlan.program_code).where(
+                    StudyPlan.status == PlanStatus.active, StudyPlan.intake_year.is_not(None)
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    passports = (
+        (
+            await session.execute(
+                sa.select(ProgramPassport.program_id, ProgramPassport.code).where(ProgramPassport.is_current)
+            )
+        )
+        .tuples()
+        .all()
+    )
+
+    def index(pairs) -> tuple[set, set]:
+        return {pid for pid, _ in pairs if pid}, {normalize_code(code) for _, code in pairs if code}
+
+    plan_ids, plan_codes = index(planned)
+    passport_ids, passport_codes = index(passports)
+    sources = {}
+    for p in programs:
+        code = normalize_code(p.code) if p.code else None
+        if p.id in plan_ids or (code and code in plan_codes):
+            sources[p.id] = "plan"
+        elif p.id in passport_ids or (code and code in passport_codes):
+            sources[p.id] = "passport"
+    return sources
+
+
+async def _have(session: AsyncSession, program: Program, semester: str) -> set[str]:
+    return set(
+        await session.scalars(
+            sa.select(SemesterCourse.course_key).where(
+                SemesterCourse.semester == semester, SemesterCourse.program_id == program.id
+            )
+        )
+    )
+
+
+# A matrix row that heads a group of disciplines rather than naming one ("Трек ...", "Научно-педагогический блок").
+_GROUP_ROW = re.compile(r"^(трек|track)\b|\b(блок|block|модуль|module|компонент|component)\b", re.IGNORECASE)
+_EDGE_NUMBERS = re.compile(r"^[\W\d_]*\d+\s+|\s+\d+\W*$")
+_QUOTES = ' "\u201d\u201c\u00ab\u00bb'
+
+
+def _passport_names(text: str) -> dict[str, str]:
+    """kk/ru/en names from a matrix row's text, "6 Кукыктык.../ Методология правового анализа/ Legal Analysis 5":
+    the row number before and the credits after are dropped. Only for a row the site's disciplines do not match."""
+    parts = [p.strip(_QUOTES) for p in text.split("/")]
+    if len(parts) >= 3:
+        names = {"kk": parts[0], "ru": parts[1], "en": "/".join(parts[2:])}
+    else:
+        names = {"ru": " / ".join(parts)}
+    return {k: _EDGE_NUMBERS.sub("", v).strip(_QUOTES) for k, v in names.items() if v}
+
+
+async def _passport_draft(session: AsyncSession, program: Program, semester: str) -> out.PlanDraft | None:
+    """All the disciplines of the program's current passport, for a program with no study plan. A passport has no
+    years or terms, so nothing marks which are taught this semester."""
+    conditions = [ProgramPassport.program_id == program.id]
+    if program.code:
+        conditions.append(ProgramPassport.code == normalize_code(program.code))
+    passport = await session.scalar(
+        sa.select(ProgramPassport)
+        .where(ProgramPassport.is_current, sa.or_(*conditions))
+        .order_by((ProgramPassport.program_id == program.id).desc(), ProgramPassport.year.desc())
+        .limit(1)
+    )
+    if passport is None:
+        return None
+    # A row matched to the site's discipline takes its names from there: the row's own text is a scan's, with OCR noise.
+    ids = [d.program_discipline_id for d in passport.disciplines if d.program_discipline_id]
+    site = {
+        d.id: d
+        for d in await session.scalars(sa.select(ProgramDiscipline).where(ProgramDiscipline.id.in_(ids)))
+    }
+    have = await _have(session, program, semester)
+    draft = out.PlanDraft(
+        program_id=program.id,
+        semester=semester,
+        supported=True,
+        source="passport",
+        passport_year=passport.year,
+    )
+    seen: set[str] = set()
+    for row in passport.disciplines:
+        matched = site.get(row.program_discipline_id) if row.program_discipline_id else None
+        names = {k: v.strip() for k, v in (matched.name or {}).items() if v and v.strip()} if matched else {}
+        if not names:
+            names = _passport_names(row.text)
+            if any(_GROUP_ROW.search(v) for v in names.values()):
+                continue
+        title = names.get("ru") or next(iter(names.values()), "")
+        if len(title) < 3:
+            continue
+        key = course_key(None, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        draft.courses.append(
+            out.PlanDraftCourse(code=None, title=title, names=names, credits=None, in_list=key in have)
+        )
+    return draft
+
+
 async def plan_draft(session: AsyncSession, program: Program, semester: str) -> out.PlanDraft:
+    """The program's courses of this semester in its active study plans; with no study plan, its passport's."""
     draft = out.PlanDraft(program_id=program.id, semester=semester, supported=False)
     term_of = academic_term(semester)
-    if term_of is None:
-        return draft
-    draft.supported = True
-    start, term = term_of
     conditions = [StudyPlan.program_id == program.id]
     if program.code:
         conditions.append(StudyPlan.program_code == normalize_code(program.code))
@@ -1064,14 +1179,14 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
             )
         ).unique()
     )
+    if not plans and (passport := await _passport_draft(session, program, semester)):
+        return passport
+    if term_of is None:
+        return draft
+    draft.supported = True
+    start, term = term_of
     draft.first_year_missing = bool(plans) and not any(p.intake_year == start for p in plans)
-    have = set(
-        await session.scalars(
-            sa.select(SemesterCourse.course_key).where(
-                SemesterCourse.semester == semester, SemesterCourse.program_id == program.id
-            )
-        )
-    )
+    have = await _have(session, program, semester)
     seen: set[str] = set()
     for plan in sorted(plans, key=lambda p: -(p.intake_year or 0)):
         year = start - (plan.intake_year or 0) + 1

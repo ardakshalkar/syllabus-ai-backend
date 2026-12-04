@@ -223,3 +223,95 @@ async def test_the_collection_page_counts_from_the_list(ref, client_for):
     # A professor reads their School's row as before, now with the counts.
     mine = (await client_for(ref["users"]["shalkar"]).get("/collection", params={"semester": FALL})).json()
     assert digital(mine)["missing"] == 1
+
+
+async def test_with_no_study_plan_the_passport_offers_its_disciplines(ref, client_for):
+    from datetime import UTC, datetime
+
+    import sqlalchemy as sa
+
+    from app.db import pg
+    from app.models import PassportDiscipline, Program, ProgramDiscipline, ProgramPassport
+
+    async with pg.session_scope() as session:
+        program = await session.scalar(
+            sa.select(Program)
+            .where(Program.school_id == ref["schools"]["digital"].id)
+            .order_by(Program.name)
+            .limit(1)
+        )
+        site = ProgramDiscipline(
+            program_id=program.id, number=1, name={"ru": "Менеджмент", "en": "Management"}
+        )
+        session.add(site)
+        await session.flush()
+        rows = [
+            ("1 Менеджмент/ Менеджмент/ Management 2", site.id),  # matched: the site's names, not the scan's
+            (
+                "1 Fылыми-педагогикалык блок/ Научно-педагогический блок/ Scientific and pedagogical block",
+                None,
+            ),
+            (
+                '"Стратегиялык баскару" мамандануы/Трек "Стратегическое управление"/"Strategic Management" track',
+                None,
+            ),
+            ("7 Бизнес-зерттеу/Бизнес-исследование/Busincss research 3", None),
+            ("8 Бизнес-зерттеу/ Бизнес-исследование/ Business research 3", None),  # the same discipline again
+        ]
+        session.add(
+            ProgramPassport(
+                code=program.code or "7M00001",
+                year=2025,
+                program_id=program.id,
+                filename="p.pdf",
+                is_current=True,
+                imported_at=datetime.now(UTC),
+                disciplines=[
+                    PassportDiscipline(
+                        position=i, text=t, program_discipline_id=d, outcome_numbers=[1], page=4
+                    )
+                    for i, (t, d) in enumerate(rows, 1)
+                ],
+            )
+        )
+        program_id = program.id
+
+    admin = client_for(ref["users"]["admin.digital"])
+    school = await _list(admin, ref)
+    assert next(p for p in school["programs"] if p["program_id"] == str(program_id))["draft"] == "passport"
+
+    await admin.post(
+        "/course-list/courses", json={"semester": FALL, "program_id": str(program_id), "title": "Менеджмент"}
+    )
+    draft = (
+        await admin.get("/course-list/plan-draft", params={"semester": FALL, "program_id": str(program_id)})
+    ).json()
+    assert (draft["source"], draft["passport_year"]) == ("passport", 2025)
+    assert [(c["title"], c["names"].get("en"), c["year"], c["in_list"]) for c in draft["courses"]] == [
+        ("Менеджмент", "Management", None, True),
+        ("Бизнес-исследование", "Busincss research", None, False),
+    ]
+    # A passport has no terms, so it is offered whatever the semester is called.
+    summer = await admin.get(
+        "/course-list/plan-draft", params={"semester": "Summer 2026", "program_id": str(program_id)}
+    )
+    assert summer.json()["source"] == "passport"
+
+    added = await admin.post(
+        "/course-list/courses/bulk",
+        json={
+            "semester": FALL,
+            "source": "passport",
+            "rows": [
+                {
+                    "program_id": str(program_id),
+                    "title": "Бизнес-исследование",
+                    "names": draft["courses"][1]["names"],
+                }
+            ],
+        },
+    )
+    assert added.status_code == 200, added.text
+    school = await _list(admin, ref)
+    listed = next(p for p in school["programs"] if p["program_id"] == str(program_id))
+    assert {c["title"]: c["source"] for c in listed["courses"]}["Бизнес-исследование"] == "passport"

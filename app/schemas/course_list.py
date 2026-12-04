@@ -47,6 +47,8 @@ class ListProgram(Schema):
     name: str
     loaded: bool  # the School has put at least one course in its list
     can_edit: bool
+    # Where a draft of the list can come from: an active study plan, else the program's passport; None: neither.
+    draft: Literal["plan", "passport"] | None = None
     courses: list[ListCourse] = []
     found: list[ListSyllabus] = []  # no list yet: the syllabi of this program stand for it
     expected: int = 0
@@ -141,7 +143,7 @@ class RowsIn(Schema):
 
     semester: str = Field(min_length=1, max_length=40)
     rows: list[RowIn] = Field(max_length=1000)
-    source: Literal["plan", "web", "mcp", "api"] = "web"
+    source: Literal["plan", "passport", "web", "mcp", "api"] = "web"
 
 
 class FileIn(Schema):
@@ -197,8 +199,8 @@ class PlanDraftCourse(Schema):
     names: dict[str, str] = {}
     credits: float | None
     elective_group: str | None = None
-    intake_year: int
-    year: int
+    intake_year: int | None = None  # None for a passport's discipline: the passport does not say
+    year: int | None = None
     in_list: bool = False
 
 
@@ -207,4 +209,8 @@ class PlanDraft(Schema):
     semester: str
     supported: bool  # False: the semester's name says neither fall nor spring
     first_year_missing: bool = False
+    # "passport": the program has no study plan, so these are all the disciplines of its passport's matrix, of every
+    # year and term; the School ticks the ones taught this semester.
+    source: Literal["plan", "passport"] = "plan"
+    passport_year: int | None = None
     courses: list[PlanDraftCourse] = []

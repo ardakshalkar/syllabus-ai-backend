@@ -80,7 +80,7 @@ async def add_courses(body: s.RowsIn, principal: CurrentUser, session: DbSession
             names=r.names,
             credits=r.credits,
             retake=r.retake,
-            source=body.source if body.source == "plan" else _source(channel),
+            source=body.source if body.source in ("plan", "passport") else _source(channel),
             user_id=principal.id,
             channel=channel,
             teachers=svc.clean_teachers(r.teachers),
