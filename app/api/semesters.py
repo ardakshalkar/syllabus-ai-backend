@@ -165,8 +165,8 @@ async def delete_semester(semester_id: uuid.UUID, principal: CurrentUser, sessio
 async def copy_into_semester(
     semester_id: uuid.UUID, body: CopyIn, principal: CurrentUser, session: DbSession
 ) -> CopyOut:
-    """Copy an earlier semester's course lists (with teachers, unconfirmed) and, if asked, its Drive folders (names
-    only, no links).
+    """Copy an earlier semester's course lists (with teachers, unconfirmed). Drive folders are not copied: each
+    semester a School adds its new folder.
     What this semester already has is kept, so running it twice adds nothing the second time."""
     _ensure_keeps_semesters(principal)
     semester = await session.get(Semester, semester_id)
@@ -179,11 +179,9 @@ async def copy_into_semester(
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No semester named {body.from_semester}")
     if source == semester.name:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Copy from another semester")
-    courses, folders = await course_list.copy_forward(
-        session, source, semester.name, courses=body.courses, folders=body.folders, user_id=principal.id
-    )
+    courses = await course_list.copy_forward(session, source, semester.name, user_id=principal.id)
     await session.commit()
-    return CopyOut(courses=courses, folders=folders)
+    return CopyOut(courses=courses)
 
 
 @router.get("/semesters/readiness", response_model=ReadinessOut)

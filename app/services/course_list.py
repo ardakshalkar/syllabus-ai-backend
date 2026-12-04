@@ -30,7 +30,6 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.rbac import Principal, forbidden, manages_school
-from app.enums import FolderStatus
 from app.models import (
     Course,
     CourseProgram,
@@ -741,71 +740,43 @@ async def mine(session: AsyncSession, principal: Principal, semester: str) -> li
     return result
 
 
-async def copy_forward(
-    session: AsyncSession, source: str, target: str, *, courses: bool, folders: bool, user_id: uuid.UUID
-) -> tuple[int, int]:
-    """Copy the course lists (with their teachers, to be confirmed) and, if asked, the Drive folders (their names, not
-    their links) of the `source` semester into `target`. What `target` already has is kept, so running it again adds
-    nothing. Links between syllabi and courses belong to one semester and are never copied. Returns (courses, folders)."""
-    n_courses = n_folders = 0
-    if courses:
-        have = set(
-            (
-                await session.execute(
-                    sa.select(SemesterCourse.program_id, SemesterCourse.course_key).where(
-                        SemesterCourse.semester == target
-                    )
-                )
-            ).tuples()
-        )
-        for r in await session.scalars(sa.select(SemesterCourse).where(SemesterCourse.semester == source)):
-            if (r.program_id, r.course_key) in have:
-                continue
-            session.add(
-                SemesterCourse(
-                    semester=target,
-                    program_id=r.program_id,
-                    course_key=r.course_key,
-                    code=r.code,
-                    title=r.title,
-                    names=r.names,
-                    credits=r.credits,
-                    retake=r.retake,
-                    teachers=list(r.teachers or []),
-                    confirmed=False,
-                    source="copy",
-                    created_by=user_id,
+async def copy_forward(session: AsyncSession, source: str, target: str, *, user_id: uuid.UUID) -> int:
+    """Copy the course lists (with their teachers, to be confirmed) of the `source` semester into `target`. What
+    `target` already has is kept, so running it again adds nothing. Links between syllabi and courses belong to one
+    semester and are never copied. Drive folders are not copied either: each semester a School adds its new folder,
+    and a copied name without a link only looked like a broken folder. Returns the number of courses copied."""
+    n_courses = 0
+    have = set(
+        (
+            await session.execute(
+                sa.select(SemesterCourse.program_id, SemesterCourse.course_key).where(
+                    SemesterCourse.semester == target
                 )
             )
-            n_courses += 1
-    if folders:
-        have_f = set(
-            (
-                await session.execute(
-                    sa.select(UploadFolder.school_id, UploadFolder.path).where(
-                        UploadFolder.semester == target
-                    )
-                )
-            ).tuples()
-        )
-        for f in await session.scalars(sa.select(UploadFolder).where(UploadFolder.semester == source)):
-            path = f.path.replace(source, target)
-            if (f.school_id, path) in have_f:
-                continue
-            # The name only, never the Drive link: the old folder holds last semester's files, which a sync would
-            # read into this semester. The School pastes the new folder's link.
-            session.add(
-                UploadFolder(
-                    school_id=f.school_id,
-                    path=path,
-                    semester=target,
-                    drive_folder_id=None,
-                    status=FolderStatus.not_started,
-                )
+        ).tuples()
+    )
+    for r in await session.scalars(sa.select(SemesterCourse).where(SemesterCourse.semester == source)):
+        if (r.program_id, r.course_key) in have:
+            continue
+        session.add(
+            SemesterCourse(
+                semester=target,
+                program_id=r.program_id,
+                course_key=r.course_key,
+                code=r.code,
+                title=r.title,
+                names=r.names,
+                credits=r.credits,
+                retake=r.retake,
+                teachers=list(r.teachers or []),
+                confirmed=False,
+                source="copy",
+                created_by=user_id,
             )
-            n_folders += 1
+        )
+        n_courses += 1
     await session.flush()
-    return n_courses, n_folders
+    return n_courses
 
 
 async def link(

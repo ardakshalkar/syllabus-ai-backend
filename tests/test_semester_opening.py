@@ -61,10 +61,13 @@ async def test_a_draft_is_prepared_copied_into_then_opened(ref, client_for):
     assert refused.status_code == 422  # a draft cannot be current
     assert (await admin.post(f"/semesters/{sid}/copy", json={"from_semester": FALL})).status_code == 403
 
-    copied = await provost.post(f"/semesters/{sid}/copy", json={"from_semester": FALL, "folders": True})
-    assert copied.status_code == 200 and copied.json()["courses"] == 1
-    again = await provost.post(f"/semesters/{sid}/copy", json={"from_semester": FALL, "folders": True})
-    assert again.json() == {"courses": 0, "folders": 0}
+    copied = await provost.post(f"/semesters/{sid}/copy", json={"from_semester": FALL})
+    assert copied.status_code == 200 and copied.json() == {"courses": 1}
+    again = await provost.post(f"/semesters/{sid}/copy", json={"from_semester": FALL})
+    assert again.json() == {"courses": 0}
+    # Drive folders are never carried over: the School adds this semester's folder itself.
+    folders = await provost.get("/collection", params={"semester": "Spring 2027"})
+    assert all(not row["folders"] for row in folders.json())
 
     mine = await shalkar.get("/course-list/mine", params={"semester": "Spring 2027"})
     assert mine.status_code == 200 and mine.json() == []  # not confirmed yet

@@ -51,17 +51,15 @@ class SemesterPatch(Schema):
 
 
 class CopyIn(Schema):
-    """Copy from an earlier semester into this one. Program passports and outcomes are not per semester, so
-    they carry over by themselves."""
+    """Copy an earlier semester's course lists, with their teachers, into this one; each School confirms them.
+    Program passports and outcomes are not per semester, so they carry over by themselves. Drive folders are never
+    copied: each semester a School adds its new folder."""
 
     from_semester: str = Field(min_length=1, max_length=40)
-    courses: bool = True  # the course lists, with their teachers, each to be confirmed by the School
-    folders: bool = False  # the Drive folders' names, without links: Schools make a new folder each semester
 
 
 class CopyOut(Schema):
     courses: int
-    folders: int
 
 
 class ReadinessItem(Schema):
