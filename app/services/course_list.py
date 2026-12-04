@@ -1171,7 +1171,7 @@ async def _all_terms_draft(
     seen: set[str] = set()
     for plan in sorted(plans, key=lambda p: -(p.intake_year or 0)):
         for c in plan.courses:
-            if c.year is None:
+            if c.year is None and not c.elective_group:
                 continue
             key = course_key(c.code, c.title)
             if key in seen:
@@ -1190,7 +1190,7 @@ async def _all_terms_draft(
                     in_list=key in have,
                 )
             )
-    draft.courses.sort(key=lambda c: (c.year or 0, c.term or 0, c.elective_group or ""))
+    draft.courses.sort(key=lambda c: (c.year is None, c.year or 0, c.term or 0, c.elective_group or ""))
     return draft
 
 
@@ -1221,18 +1221,22 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
     draft.first_year_missing = bool(plans) and not any(p.intake_year == start for p in plans)
     have = await _have(session, program, semester)
     seen: set[str] = set()
+    pooled_seen: set[str] = set()
+    undated: list[out.PlanDraftCourse] = []
     for plan in sorted(plans, key=lambda p: -(p.intake_year or 0)):
         year = start - (plan.intake_year or 0) + 1
         if not 1 <= year <= YEARS:
             continue
         for c in plan.courses:
-            if c.year != year or c.term != term:
+            # An elective the plan lists with no year or term may be one of this semester's: offered, not ticked.
+            pooled = c.year is None and bool(c.elective_group)
+            if not pooled and (c.year != year or c.term != term):
                 continue
             key = course_key(c.code, c.title)
-            if key in seen:
+            if key in (pooled_seen if pooled else seen):
                 continue
-            seen.add(key)
-            draft.courses.append(
+            (pooled_seen if pooled else seen).add(key)
+            (undated if pooled else draft.courses).append(
                 out.PlanDraftCourse(
                     code=c.code,
                     title=c.title or c.code or "",
@@ -1240,8 +1244,10 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
                     credits=c.credits,
                     elective_group=c.elective_group,
                     intake_year=plan.intake_year or 0,
-                    year=year,
+                    year=None if pooled else year,
                     in_list=key in have,
                 )
             )
+    # A course already offered for the semester is not offered again among them.
+    draft.courses += [u for u in undated if course_key(u.code, u.title) not in seen]
     return draft

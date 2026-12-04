@@ -321,3 +321,51 @@ async def test_with_no_study_plan_the_passport_offers_its_disciplines(ref, clien
     school = await _list(admin, ref)
     listed = next(p for p in school["programs"] if p["program_id"] == str(program_id))
     assert {c["title"]: c["source"] for c in listed["courses"]}["Бизнес-исследование"] == "passport"
+
+
+async def test_electives_a_plan_gives_no_term_are_offered_apart(ref, client_for):
+    import sqlalchemy as sa
+
+    from app.db import pg
+    from app.models import Program
+    from app.services import study_plans as sp
+    from tests.test_plan_coverage import _c, _plan, _setup
+
+    await _setup(ref)
+    async with pg.session_scope() as session:
+        # Intake 2024 is in its third year; its electives are a pool with no year or term, as the advisor kept them.
+        await sp.import_export(
+            session,
+            {
+                "plans": [
+                    _plan(
+                        "6B06170",
+                        2024,
+                        [
+                            _c("NET 3101", "Networks", year=3),
+                            _c("LAW 9001", "IT law", year=None, term=None, group="AUTO_ELECT_MAJOR"),
+                            _c("DB 2102", "Databases", year=None, term=None, group="AUTO_ELECT_MAJOR"),
+                            _c("XX 9002", "Not an elective", year=None, term=None),
+                        ],
+                        3010,
+                    )
+                ]
+            },
+        )
+        program_id = await session.scalar(sa.select(Program.id).where(Program.code == "6B06170"))
+    admin = client_for(ref["users"]["admin.digital"])
+    draft = (
+        await admin.get("/course-list/plan-draft", params={"semester": FALL, "program_id": str(program_id)})
+    ).json()
+    rows = [(c["code"], c["year"], c["intake_year"]) for c in draft["courses"]]
+    # The semester's courses first; then the pooled elective, with its plan's intake and no year. Databases is
+    # already offered for the semester, and a course with no term and no group is not an elective: neither repeats.
+    assert rows[-1] == ("LAW 9001", None, 2024)
+    assert ("NET 3101", 3, 2024) in rows
+    assert [r[0] for r in rows].count("DB 2102") == 1 and "XX 9002" not in [r[0] for r in rows]
+    summer = (
+        await admin.get(
+            "/course-list/plan-draft", params={"semester": "Summer 2026", "program_id": str(program_id)}
+        )
+    ).json()
+    assert summer["courses"][-1]["code"] == "LAW 9001" and summer["courses"][-1]["year"] is None

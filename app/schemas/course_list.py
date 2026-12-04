@@ -200,6 +200,8 @@ class PlanDraftCourse(Schema):
     credits: float | None
     elective_group: str | None = None
     intake_year: int | None = None  # None for a passport's discipline: the passport does not say
+    # None for a passport's discipline, and for an elective a plan lists with no year or term (its converter kept the
+    # options apart from the slots they fill): offered with the plan's intake, for the School to tick.
     year: int | None = None
     term: int | None = None  # 1 or 2 within the year; given only when the draft has every term
     in_list: bool = False
