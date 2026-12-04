@@ -201,6 +201,7 @@ class PlanDraftCourse(Schema):
     elective_group: str | None = None
     intake_year: int | None = None  # None for a passport's discipline: the passport does not say
     year: int | None = None
+    term: int | None = None  # 1 or 2 within the year; given only when the draft has every term
     in_list: bool = False
 
 
@@ -212,5 +213,8 @@ class PlanDraft(Schema):
     # "passport": the program has no study plan, so these are all the disciplines of its passport's matrix, of every
     # year and term; the School ticks the ones taught this semester.
     source: Literal["plan", "passport"] = "plan"
+    # True when the semester's name says neither fall nor spring: then every course of the study plans is offered,
+    # of every year and term, none ticked, and the School ticks the ones taught.
+    all_terms: bool = False
     passport_year: int | None = None
     courses: list[PlanDraftCourse] = []

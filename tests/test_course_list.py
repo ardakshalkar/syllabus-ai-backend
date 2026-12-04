@@ -188,10 +188,16 @@ async def test_a_study_plan_offers_a_draft(ref, client_for):
         ("ETH 2103", "G1", False),
         ("RE 2104", "G1", False),
     ]
-    summer = await admin.get(
-        "/course-list/plan-draft", params={"semester": "Summer 2026", "program_id": str(program_id)}
-    )
-    assert summer.json()["supported"] is False
+    # A semester whose name says neither fall nor spring offers every course of the plans, by year and term.
+    summer = (
+        await admin.get(
+            "/course-list/plan-draft", params={"semester": "Summer 2026", "program_id": str(program_id)}
+        )
+    ).json()
+    assert summer["supported"] and summer["all_terms"]
+    courses = [(c["code"], c["year"], c["term"]) for c in summer["courses"]]
+    assert ("ML 2201", 2, 2) in courses and ("DB 2102", 2, 1) in courses
+    assert courses == sorted(courses, key=lambda c: (c[1], c[2]))
 
 
 async def test_the_collection_page_counts_from_the_list(ref, client_for):

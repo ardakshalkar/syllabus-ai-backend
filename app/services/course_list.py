@@ -1161,6 +1161,39 @@ async def _passport_draft(session: AsyncSession, program: Program, semester: str
     return draft
 
 
+async def _all_terms_draft(
+    session: AsyncSession, program: Program, semester: str, plans: list[StudyPlan]
+) -> out.PlanDraft:
+    """Every course of the program's study plans, by year and term, for a semester whose name does not tell which
+    term it is (a test semester, a summer one). A course in several plans is offered once, as the latest plan has it."""
+    have = await _have(session, program, semester)
+    draft = out.PlanDraft(program_id=program.id, semester=semester, supported=True, all_terms=True)
+    seen: set[str] = set()
+    for plan in sorted(plans, key=lambda p: -(p.intake_year or 0)):
+        for c in plan.courses:
+            if c.year is None:
+                continue
+            key = course_key(c.code, c.title)
+            if key in seen:
+                continue
+            seen.add(key)
+            draft.courses.append(
+                out.PlanDraftCourse(
+                    code=c.code,
+                    title=c.title or c.code or "",
+                    names=c.names or {},
+                    credits=c.credits,
+                    elective_group=c.elective_group,
+                    intake_year=plan.intake_year,
+                    year=c.year,
+                    term=c.term,
+                    in_list=key in have,
+                )
+            )
+    draft.courses.sort(key=lambda c: (c.year or 0, c.term or 0, c.elective_group or ""))
+    return draft
+
+
 async def plan_draft(session: AsyncSession, program: Program, semester: str) -> out.PlanDraft:
     """The program's courses of this semester in its active study plans; with no study plan, its passport's."""
     draft = out.PlanDraft(program_id=program.id, semester=semester, supported=False)
@@ -1182,7 +1215,7 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
     if not plans and (passport := await _passport_draft(session, program, semester)):
         return passport
     if term_of is None:
-        return draft
+        return await _all_terms_draft(session, program, semester, plans) if plans else draft
     draft.supported = True
     start, term = term_of
     draft.first_year_missing = bool(plans) and not any(p.intake_year == start for p in plans)
