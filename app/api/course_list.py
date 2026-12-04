@@ -216,7 +216,8 @@ async def plan_draft(
     session: DbSession,
     program_id: uuid.UUID,
     semester: str = Query(min_length=1, max_length=40),
+    all_terms: bool = Query(False, description="every course of the plans, not only this semester's"),
 ):
     """The program's courses of this semester in its active study plans, to pick from. Nothing is changed."""
     program = await svc.program_for_edit(session, principal, program_id)
-    return await svc.plan_draft(session, program, semester)
+    return await svc.plan_draft(session, program, semester, all_terms=all_terms)

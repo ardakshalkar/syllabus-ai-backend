@@ -262,7 +262,21 @@ def _teachers(row: SemesterCourse, names: dict[str, str]) -> list[out.ListTeache
     return [out.ListTeacher(email=e, name=names.get(e)) for e in row.teachers or []]
 
 
-def course_out(row: SemesterCourse, names: dict[str, str], syllabi: list[out.ListSyllabus] | None = None):
+async def _adders(session: AsyncSession, rows: list[SemesterCourse]) -> dict[uuid.UUID, out.ListTeacher]:
+    """The person who added each course, by account id."""
+    ids = {r.created_by for r in rows if r.created_by}
+    if not ids:
+        return {}
+    found = await session.execute(sa.select(User.id, User.email, User.name).where(User.id.in_(ids)))
+    return {uid: out.ListTeacher(email=email, name=name) for uid, email, name in found.tuples()}
+
+
+def course_out(
+    row: SemesterCourse,
+    names: dict[str, str],
+    syllabi: list[out.ListSyllabus] | None = None,
+    adders: dict[uuid.UUID, out.ListTeacher] | None = None,
+):
     return out.ListCourse(
         id=row.id,
         program_id=row.program_id,
@@ -274,12 +288,16 @@ def course_out(row: SemesterCourse, names: dict[str, str], syllabi: list[out.Lis
         source=row.source,
         teachers=_teachers(row, names),
         confirmed=row.confirmed,
+        added_by=(adders or {}).get(row.created_by) if row.created_by else None,
+        added_at=row.__dict__.get("created_at"),  # not loaded on a row just added: no lazy load here
         syllabi=syllabi or [],
     )
 
 
 async def course_out_one(session: AsyncSession, row: SemesterCourse) -> out.ListCourse:
-    return course_out(row, await _names_of(session, set(row.teachers or [])))
+    return course_out(
+        row, await _names_of(session, set(row.teachers or [])), adders=await _adders(session, [row])
+    )
 
 
 async def teaches_listed(session: AsyncSession, email: str) -> bool:
@@ -351,6 +369,7 @@ async def build(
             links[(cid, sid)] = linked
     found = await _found(session, semester, headers=bool(rows))
     teacher_names = await _names_of(session, {e for r in rows for e in r.teachers or []})
+    adders = await _adders(session, rows)
 
     matched: dict[uuid.UUID, list[out.ListSyllabus]] = defaultdict(list)  # row id -> its syllabi
     used: set[uuid.UUID] = set()
@@ -388,7 +407,7 @@ async def build(
                 loaded=bool(prog_rows),
                 can_edit=can_edit(principal, p),
                 draft=sources.get(p.id),
-                courses=[course_out(r, teacher_names, matched.get(r.id, [])) for r in prog_rows],
+                courses=[course_out(r, teacher_names, matched.get(r.id, []), adders) for r in prog_rows],
             )
         for f in found:
             if f.school_id != school.id or f.id in used:
@@ -1162,39 +1181,49 @@ async def _passport_draft(session: AsyncSession, program: Program, semester: str
 
 
 async def _all_terms_draft(
-    session: AsyncSession, program: Program, semester: str, plans: list[StudyPlan]
+    session: AsyncSession,
+    program: Program,
+    semester: str,
+    plans: list[StudyPlan],
+    term_of: tuple[int, int] | None = None,
 ) -> out.PlanDraft:
     """Every course of the program's study plans, by year and term, for a semester whose name does not tell which
-    term it is (a test semester, a summer one). A course in several plans is offered once, as the latest plan has it."""
+    term it is (a test semester, a summer one), or when the School asks for them all. A course in several plans is
+    offered once, as the latest plan has it. With a known term, the courses of this semester are marked."""
     have = await _have(session, program, semester)
     draft = out.PlanDraft(program_id=program.id, semester=semester, supported=True, all_terms=True)
-    seen: set[str] = set()
+    seen: dict[str, out.PlanDraftCourse] = {}
     for plan in sorted(plans, key=lambda p: -(p.intake_year or 0)):
+        now = (term_of[0] - (plan.intake_year or 0) + 1, term_of[1]) if term_of else None
         for c in plan.courses:
             if c.year is None and not c.elective_group:
                 continue
             key = course_key(c.code, c.title)
-            if key in seen:
+            this_term = now == (c.year, c.term)
+            # The latest plan's version, unless an older plan has the course in this very semester: that one is
+            # shown, so a course taught now is marked even when a later intake moved it to another term.
+            if key in seen and not (this_term and not seen[key].this_term):
                 continue
-            seen.add(key)
-            draft.courses.append(
-                out.PlanDraftCourse(
-                    code=c.code,
-                    title=c.title or c.code or "",
-                    names=c.names or {},
-                    credits=c.credits,
-                    elective_group=c.elective_group,
-                    intake_year=plan.intake_year,
-                    year=c.year,
-                    term=c.term,
-                    in_list=key in have,
-                )
+            seen[key] = out.PlanDraftCourse(
+                code=c.code,
+                title=c.title or c.code or "",
+                names=c.names or {},
+                credits=c.credits,
+                elective_group=c.elective_group,
+                intake_year=plan.intake_year,
+                year=c.year,
+                term=c.term,
+                this_term=this_term,
+                in_list=key in have,
             )
+    draft.courses = list(seen.values())
     draft.courses.sort(key=lambda c: (c.year is None, c.year or 0, c.term or 0, c.elective_group or ""))
     return draft
 
 
-async def plan_draft(session: AsyncSession, program: Program, semester: str) -> out.PlanDraft:
+async def plan_draft(
+    session: AsyncSession, program: Program, semester: str, *, all_terms: bool = False
+) -> out.PlanDraft:
     """The program's courses of this semester in its active study plans; with no study plan, its passport's."""
     draft = out.PlanDraft(program_id=program.id, semester=semester, supported=False)
     term_of = academic_term(semester)
@@ -1216,6 +1245,8 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
         return passport
     if term_of is None:
         return await _all_terms_draft(session, program, semester, plans) if plans else draft
+    if all_terms and plans:
+        return await _all_terms_draft(session, program, semester, plans, term_of)
     draft.supported = True
     start, term = term_of
     draft.first_year_missing = bool(plans) and not any(p.intake_year == start for p in plans)
@@ -1245,6 +1276,7 @@ async def plan_draft(session: AsyncSession, program: Program, semester: str) -> 
                     elective_group=c.elective_group,
                     intake_year=plan.intake_year or 0,
                     year=None if pooled else year,
+                    this_term=not pooled,
                     in_list=key in have,
                 )
             )

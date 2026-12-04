@@ -321,6 +321,8 @@ async def test_with_no_study_plan_the_passport_offers_its_disciplines(ref, clien
     school = await _list(admin, ref)
     listed = next(p for p in school["programs"] if p["program_id"] == str(program_id))
     assert {c["title"]: c["source"] for c in listed["courses"]}["Бизнес-исследование"] == "passport"
+    added = next(c for c in listed["courses"] if c["title"] == "Бизнес-исследование")
+    assert added["added_by"]["email"] == ref["users"]["admin.digital"].email and added["added_at"]
 
 
 async def test_electives_a_plan_gives_no_term_are_offered_apart(ref, client_for):
@@ -369,3 +371,13 @@ async def test_electives_a_plan_gives_no_term_are_offered_apart(ref, client_for)
         )
     ).json()
     assert summer["courses"][-1]["code"] == "LAW 9001" and summer["courses"][-1]["year"] is None
+    # Asked for every term in a fall semester: all of them, the fall's marked as this semester's.
+    wide = (
+        await admin.get(
+            "/course-list/plan-draft",
+            params={"semester": FALL, "program_id": str(program_id), "all_terms": "true"},
+        )
+    ).json()
+    marks = {c["code"]: c["this_term"] for c in wide["courses"]}
+    assert wide["all_terms"] and marks["NET 3101"] and marks["DB 2102"] and not marks["ML 2201"]
+    assert not marks["LAW 9001"]

@@ -1,6 +1,7 @@
 """The course list of a semester (services/course_list.py)."""
 
 import uuid
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
@@ -38,6 +39,9 @@ class ListCourse(Schema):
     source: str
     teachers: list[ListTeacher] = []  # optional; the first leads
     confirmed: bool = True  # false: copied from the previous semester, not yet confirmed by the School
+    # Who put the course in the list and when (`source` says how); None when nobody is known, e.g. a deleted account.
+    added_by: ListTeacher | None = None
+    added_at: datetime | None = None
     syllabi: list[ListSyllabus] = []
 
 
@@ -204,6 +208,8 @@ class PlanDraftCourse(Schema):
     # options apart from the slots they fill): offered with the plan's intake, for the School to tick.
     year: int | None = None
     term: int | None = None  # 1 or 2 within the year; given only when the draft has every term
+    # Taught this semester, by the plan: its year of study and term are the ones the plan's intake is in now.
+    this_term: bool = False
     in_list: bool = False
 
 
