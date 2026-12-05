@@ -110,13 +110,15 @@ async def get_syllabus(syllabus_id: uuid.UUID, principal: CurrentUser, session: 
     syllabus = await syllabi.get_syllabus(session, syllabus_id)
     version = await syllabi.current_version(session, syllabus)
     latest = await checks.latest_run(session, version.id) if version else None
+    transitions = await approval.available_transitions(session, principal, syllabus)
     return {
         **detail,
-        "is_course_lead": detail["course_lead_id"] == principal.id,
+        # Who submits it: the teachers the course list names, else the course's lead.
+        "is_course_lead": await approval.submits(session, principal, syllabus),
         "can_check": detail["course_lead_id"] == principal.id
         or is_matched_author(principal, syllabus)
         or manages_school(principal, detail["school_id"]),
-        "available_transitions": await approval.available_transitions(session, principal, syllabus),
+        "available_transitions": transitions,
         "latest_run_id": latest.id if latest else None,
     }
 

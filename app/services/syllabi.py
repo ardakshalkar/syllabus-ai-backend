@@ -182,7 +182,7 @@ class SyllabusFilters:
     include_excluded: bool = False
 
 
-def syllabus_rows_query(principal: Principal) -> sa.Select:
+def syllabus_rows_query(principal: Principal, *, filtered: bool = True) -> sa.Select:
     current = sa.and_(
         SyllabusVersion.syllabus_id == Syllabus.id, SyllabusVersion.version == Syllabus.current_version
     )
@@ -232,7 +232,7 @@ def syllabus_rows_query(principal: Principal) -> sa.Select:
         .join(School, School.id == Program.school_id)
         .outerjoin(User, User.id == Syllabus.professor_id)
         .outerjoin(UploadFolder, UploadFolder.id == Syllabus.folder_id)
-        .where(syllabus_filter(principal))
+        .where(syllabus_filter(principal) if filtered else sa.true())
     )
 
 
@@ -363,6 +363,14 @@ async def syllabus_detail(session: AsyncSession, principal: Principal, syllabus_
     row = (
         await session.execute(syllabus_rows_query(principal).where(Syllabus.id == syllabus_id))
     ).one_or_none()
+    if row is None:
+        # A teacher the semester's course list names for this course sees it too.
+        from app.auth.rbac import names_as_teacher
+
+        syllabus = await session.get(Syllabus, syllabus_id)
+        if syllabus is not None and await names_as_teacher(session, principal, syllabus):
+            query = syllabus_rows_query(principal, filtered=False).where(Syllabus.id == syllabus_id)
+            row = (await session.execute(query)).one_or_none()
     if row is None:
         raise not_found("Syllabus")
     return row_to_dict(row)

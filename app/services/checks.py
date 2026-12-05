@@ -45,6 +45,7 @@ from app.models import (
     SessionItem,
     Syllabus,
     SyllabusVersion,
+    User,
 )
 from app.services import (
     check_mode,
@@ -735,11 +736,23 @@ async def _complete(
                     )
                 )
         if not run.session_id:
-            lead_id = await session.scalar(sa.select(Course.lead_id).where(Course.id == syllabus.course_id))
-            if lead_id:
+            from app.services.course_list import listed_teachers
+
+            # The teachers the course list names for the course, else the course's lead.
+            listed = await listed_teachers(session, syllabus)
+            if listed:
+                recipients = list(
+                    await session.scalars(sa.select(User.id).where(sa.func.lower(User.email).in_(listed)))
+                )
+            else:
+                lead_id = await session.scalar(
+                    sa.select(Course.lead_id).where(Course.id == syllabus.course_id)
+                )
+                recipients = [lead_id] if lead_id else []
+            if recipients:
                 notify(
                     session,
-                    [lead_id],
+                    recipients,
                     kind="check_completed",
                     title=f"AI check of v{version.version} completed with {issues} issue(s)",
                     payload={"syllabus_id": str(syllabus.id), "run_id": str(run_id)},

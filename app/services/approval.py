@@ -36,10 +36,17 @@ TRANSITIONS: dict[tuple[ApprovalStage, ApprovalStage], Transition] = {
 
 
 async def _actor_kind(session: AsyncSession, principal: Principal, syllabus: Syllabus) -> set[str]:
+    from app.services.course_list import listed_teachers
+
     course, program = await course_context(session, syllabus.course_id)
     kinds = set()
-    # A course read from Google Drive has no lead: whoever manages its School submits it instead.
-    if course.lead_id == principal.id or (
+    # The teachers the semester's course list names for this course submit it. With none named: the course's lead,
+    # and for a course read from Google Drive (no lead) whoever manages its School.
+    listed = await listed_teachers(session, syllabus)
+    if listed:
+        if (principal.user.email or "").casefold() in listed:
+            kinds.add("lead")
+    elif course.lead_id == principal.id or (
         course.lead_id is None and manages_school(principal, program.school_id)
     ):
         kinds.add("lead")
@@ -48,6 +55,11 @@ async def _actor_kind(session: AsyncSession, principal: Principal, syllabus: Syl
     if principal.has(Role.kok):
         kinds.add("kok")
     return kinds
+
+
+async def submits(session: AsyncSession, principal: Principal, syllabus: Syllabus) -> bool:
+    """Whether this person submits the syllabus (the "lead" of the approval chain)."""
+    return "lead" in await _actor_kind(session, principal, syllabus)
 
 
 async def available_transitions(

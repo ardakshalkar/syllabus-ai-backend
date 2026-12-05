@@ -29,9 +29,16 @@ class SemesterCourse(UUIDPk, CreatedAt, Base):
     credits: Mapped[float | None] = mapped_column(sa.Float)
     retake: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
     source: Mapped[str] = mapped_column(sa.String(10), default="web")  # web | mcp | file | plan | api | copy
-    # Who teaches it, as narxoz.kz addresses, lowercased; the first leads. Optional: an empty list is fine, and the
-    # professor is then only known from the syllabus. It decides what the professor sees, never what they may do.
-    teachers: Mapped[list[str]] = mapped_column(sa.JSON, default=list, server_default="[]")
+    # Who teaches it: [{"email": narxoz.kz address, lowercased; "lang": "kk" | "ru" | "en" | None (the stream);
+    # "lead": bool (a mark only)}]. Optional: an empty list is fine. A teacher named here sees the course and may
+    # submit its syllabus (services/approval.py); the rows of one course (same key, same teaching School) in several
+    # programs carry the same teachers, saved together.
+    teachers: Mapped[list[dict]] = mapped_column(sa.JSON, default=list, server_default="[]")
+    # The School that teaches the course, when it is not the program's (a service course): its administrator assigns
+    # the teachers. None: the program's School.
+    teaching_school_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.ForeignKey("schools.id", ondelete="SET NULL")
+    )
     # False for a row copied from the previous semester until the School confirms it (or edits it).
     confirmed: Mapped[bool] = mapped_column(default=True, server_default=sa.true())
     created_by: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("users.id", ondelete="SET NULL"))

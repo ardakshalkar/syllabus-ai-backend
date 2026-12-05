@@ -34,7 +34,13 @@ FIXED_QUERY: dict[str, dict[str, Any]] = {
 
 
 # POST endpoints that only look something up or price it: they change nothing.
-CHECK_ONLY = ("estimate_check_cost", "find_course_in_plans", "preview_course_programs_csv", "preview_course_list_file")
+CHECK_ONLY = (
+    "estimate_check_cost",
+    "find_course_in_plans",
+    "preview_course_programs_csv",
+    "preview_course_list_file",
+    "preview_teaching_load_file",
+)
 
 
 def allowed(tier: str) -> dict[tuple[str, str], str]:

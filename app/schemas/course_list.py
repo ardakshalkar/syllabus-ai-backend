@@ -8,8 +8,18 @@ from pydantic import Field, StringConstraints
 
 from app.schemas.common import Schema
 
-# Teachers' addresses, the lead first. None leaves them as they are; [] removes them.
-Teachers = list[Annotated[str, StringConstraints(strip_whitespace=True, max_length=254)]] | None
+Lang = Literal["kk", "ru", "en"]
+
+
+class TeacherIn(Schema):
+    email: str = Field(max_length=254)
+    lang: Lang | None = None  # the language stream; None: not said
+    lead: bool = False  # a mark only: who leads the stream
+
+
+# Who teaches the course: addresses (the first leads, no language) or {email, lang, lead}. None leaves them as they
+# are; [] removes them. Only the administrator of the School that teaches the course may set them.
+Teachers = list[Annotated[str, StringConstraints(strip_whitespace=True, max_length=254)] | TeacherIn] | None
 
 
 class ListSyllabus(Schema):
@@ -26,6 +36,16 @@ class ListTeacher(Schema):
     name: str | None = (
         None  # None: nobody has an account with this address yet (one is made at first sign-in)
     )
+    lang: Lang | None = None  # the language stream they teach; None: not said
+    lead: bool = False
+
+
+class ProgramRef(Schema):
+    program_id: uuid.UUID
+    code: str | None
+    name: str
+    school_id: uuid.UUID
+    school_name: str
 
 
 class ListCourse(Schema):
@@ -37,7 +57,10 @@ class ListCourse(Schema):
     credits: float | None
     retake: bool
     source: str
-    teachers: list[ListTeacher] = []  # optional; the first leads
+    teachers: list[ListTeacher] = []  # optional; leads first
+    # The School that teaches the course (None: the program's) and whether this person may assign its teachers.
+    teaching_school_id: uuid.UUID | None = None
+    can_assign: bool = False
     confirmed: bool = True  # false: copied from the previous semester, not yet confirmed by the School
     # Who put the course in the list and when (`source` says how); None when nobody is known, e.g. a deleted account.
     added_by: ListTeacher | None = None
@@ -90,6 +113,9 @@ class CourseIn(Schema):
     credits: float | None = Field(default=None, ge=0, le=60)
     retake: bool = False
     teachers: Teachers = None
+    teaching_school_id: uuid.UUID | None = (
+        None  # a course found in another program: the School that teaches it
+    )
 
 
 class CoursePatch(Schema):
@@ -98,6 +124,7 @@ class CoursePatch(Schema):
     credits: float | None = Field(default=None, ge=0, le=60)
     retake: bool | None = None
     teachers: Teachers = None
+    teaching_school_id: uuid.UUID | None = None  # null: the program's School teaches it
     confirmed: bool | None = None
 
 
@@ -136,7 +163,7 @@ class MyCourse(Schema):
     school_id: uuid.UUID
     school_name: str
     intake_mode: str  # drive: the syllabus goes into the School's Drive folder; upload: in the app
-    leads: bool  # the first teacher named
+    leads: bool  # marked as a lead of one of its streams
     teachers: list[ListTeacher] = []
     syllabi: list[ListSyllabus] = []
     folders: list[MyFolder] = []
@@ -171,9 +198,12 @@ class FileRow(Schema):
     title: str | None = None
     credits: float | None = None
     retake: bool = False
-    teachers: list[str] | None = None  # None: the file has no teacher column
+    teachers: list[str] | None = (
+        None  # None: the file has no teacher column (or this person may not set them)
+    )
     action: Literal["add", "update", "same", "error"]
     error: str | None = None
+    warning: str | None = None  # e.g. "teachers ignored": only the teaching School's administrator sets them
 
 
 class FileRemoved(Schema):
@@ -226,3 +256,78 @@ class PlanDraft(Schema):
     all_terms: bool = False
     passport_year: int | None = None
     courses: list[PlanDraftCourse] = []
+
+
+class SearchHit(Schema):
+    """A course of other programs' lists this semester, to add to one more program (GET /course-list/search)."""
+
+    code: str | None
+    title: str
+    names: dict[str, str] = {}
+    credits: float | None
+    teaching_school_id: uuid.UUID
+    teaching_school_name: str
+    programs: list[ProgramRef] = []
+    teachers: list[ListTeacher] = []
+
+
+class TeachingCourse(Schema):
+    """One course a School teaches this semester, however many programs list it (GET /course-list/teaching)."""
+
+    course_ids: list[uuid.UUID]  # its rows, one per program; a change of teachers is saved to all of them
+    code: str | None
+    title: str
+    credits: float | None
+    programs: list[ProgramRef] = []
+    teachers: list[ListTeacher] = []
+    confirmed: bool = True  # false while any of its rows is a copy the School has not confirmed
+    syllabi: int = 0  # syllabi found for it, in any of its programs
+    can_assign: bool = False
+
+
+class TeachingOut(Schema):
+    semester: str
+    school_id: uuid.UUID
+    courses: list[TeachingCourse] = []
+    assigned: int = 0  # courses with at least one teacher
+
+
+class LoadIn(Schema):
+    semester: str = Field(min_length=1, max_length=40)
+    school_id: uuid.UUID  # the School that teaches the courses
+    csv: str = Field(
+        description=(
+            "the teaching load from a department: rows of `code,title,teacher,lang,lead` separated by commas, "
+            "semicolons or tabs; the first row names the columns. One row per stream: `teacher` holds narxoz.kz "
+            "addresses, `lang` kk/ru/en, `lead` yes/no. Each course in the file gets exactly the teachers of its rows; "
+            "courses not in the file keep theirs"
+        ),
+        max_length=500_000,
+    )
+
+
+class LoadRow(Schema):
+    line: int
+    code: str | None = None
+    title: str | None = None
+    teachers: list[str] = []
+    lang: Lang | None = None
+    lead: bool = False
+    error: str | None = None  # "not in the list" | "no course" | "teacher" | "lang"
+
+
+class LoadCourse(Schema):
+    course_ids: list[uuid.UUID]
+    code: str | None
+    title: str
+    before: list[ListTeacher] = []
+    after: list[ListTeacher] = []
+    action: Literal["update", "same"]
+
+
+class LoadPreview(Schema):
+    rows: list[LoadRow] = []
+    courses: list[LoadCourse] = []
+    updated: int = 0
+    same: int = 0
+    errors: int = 0

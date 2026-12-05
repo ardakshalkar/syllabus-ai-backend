@@ -115,8 +115,16 @@ async def ensure_can_view(session: AsyncSession, principal: Principal, syllabus:
         .join(Program, Program.id == Course.program_id)
         .where(Syllabus.id == syllabus.id, syllabus_filter(principal))
     )
-    if not visible:
+    if not visible and not await names_as_teacher(session, principal, syllabus):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Syllabus not found")
+
+
+async def names_as_teacher(session: AsyncSession, principal: Principal, syllabus: Syllabus) -> bool:
+    """Whether the semester's course list names this person as a teacher of the syllabus's course."""
+    from app.services.course_list import listed_teachers
+
+    email = (principal.user.email or "").casefold()
+    return bool(email) and email in await listed_teachers(session, syllabus)
 
 
 async def ensure_can_check(

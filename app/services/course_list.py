@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.rbac import Principal, forbidden, manages_school
+from app.enums import Role
 from app.models import (
     Course,
     CourseProgram,
@@ -133,8 +134,11 @@ class Found:
         )
 
 
-async def _found(session: AsyncSession, semester: str, *, headers: bool = True) -> list[Found]:
-    """`headers`: read each syllabus's header table (from Mongo); not needed while the semester has no list."""
+async def _found(
+    session: AsyncSession, semester: str, *, headers: bool = True, syllabus_ids: list[uuid.UUID] | None = None
+) -> list[Found]:
+    """`headers`: read each syllabus's header table (from Mongo); not needed while the semester has no list.
+    `syllabus_ids`: only these syllabi."""
     from beanie.operators import In
 
     from app.documents import ExtractedDocument
@@ -164,6 +168,7 @@ async def _found(session: AsyncSession, semester: str, *, headers: bool = True) 
                 Syllabus.semester == semester,
                 Syllabus.drive_missing_at.is_(None),
                 Syllabus.inclusion != "excluded",
+                *([Syllabus.id.in_(syllabus_ids)] if syllabus_ids is not None else []),
             )
             .order_by(Course.name)
         )
@@ -237,14 +242,137 @@ def emails(values: list[str] | str | None) -> tuple[list[str], list[str]]:
     return good, bad
 
 
-def clean_teachers(values: list[str] | None) -> list[str] | None:
-    """For an API body: None stays None (leave them as they are); an address that is not one is a 422."""
+_LANGS = ("kk", "ru", "en")
+
+
+def as_teachers(addresses: list[str], lang: str | None = None, *, lead_first: bool = True) -> list[dict]:
+    """Stored teachers from plain addresses: the first leads (when `lead_first`)."""
+    return [{"email": e, "lang": lang, "lead": lead_first and i == 0} for i, e in enumerate(addresses)]
+
+
+def teacher_list(value) -> list[dict]:
+    """A row's stored teachers, leads first; also reads the old form (a list of addresses, the first leading)."""
+    items = list(value or [])
+    if items and isinstance(items[0], str):
+        return as_teachers(items)
+    return sorted((dict(t) for t in items if t.get("email")), key=lambda t: not t.get("lead"))
+
+
+def teacher_emails(value) -> list[str]:
+    return list(dict.fromkeys(t["email"] for t in teacher_list(value)))
+
+
+def clean_teachers(values) -> list[dict] | None:
+    """For an API body: addresses (the first leads) or {email, lang, lead}. None stays None (leave them as they
+    are); an address that is not one, or a language other than kk/ru/en, is a 422. The same address may teach two
+    streams; each (address, stream) is kept once."""
     if values is None:
         return None
-    good, bad = emails(values)
-    if bad:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not an email address: {bad[0]}")
-    return good
+    if all(isinstance(v, str) for v in values):
+        good, bad = emails(values)
+        if bad:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not an email address: {bad[0]}")
+        return as_teachers(good)
+    result: list[dict] = []
+    seen: set[tuple[str, str | None]] = set()
+    for v in values:
+        raw = {"email": v} if isinstance(v, str) else (v if isinstance(v, dict) else v.model_dump())
+        good, bad = emails(raw.get("email"))
+        if bad or len(good) != 1:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not an email address: {raw.get('email')}"
+            )
+        lang = raw.get("lang") or None
+        if lang is not None and lang not in _LANGS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Not a stream language: {lang}")
+        if (good[0], lang) in seen:
+            continue
+        seen.add((good[0], lang))
+        result.append({"email": good[0], "lang": lang, "lead": bool(raw.get("lead"))})
+    return sorted(result, key=lambda t: not t["lead"])
+
+
+def teachers_change(values, stored) -> list[dict] | None:
+    """The teachers to save from an API body, or None when they are what is stored (so a form that always sends
+    them changes nothing, and asks for no right to assign). Plain addresses that are the stored ones keep their
+    streams and leads."""
+    if values is None:
+        return None
+    new = clean_teachers(values) or []
+    if all(isinstance(v, str) for v in values) and [t["email"] for t in new] == teacher_emails(stored):
+        return None
+    return None if new == teacher_list(stored) else new
+
+
+def can_assign(principal: Principal, school_id: uuid.UUID | None) -> bool:
+    """Teachers are assigned by the administrator of the School that teaches the course (and administrators)."""
+    if principal.has(Role.admin):
+        return True
+    return principal.has(Role.school_admin) and school_id is not None and school_id in principal.school_ids
+
+
+def ensure_can_assign(principal: Principal, school_id: uuid.UUID | None) -> None:
+    if not can_assign(principal, school_id):
+        raise forbidden(
+            "Only the administrator of the School that teaches the course can assign its teachers"
+        )
+
+
+def teaching_school(row: SemesterCourse, program: Program) -> uuid.UUID:
+    return row.teaching_school_id or program.school_id
+
+
+async def group_rows(session: AsyncSession, row: SemesterCourse, program: Program) -> list[SemesterCourse]:
+    """The rows of the same course in every program of the semester: same key, same teaching School."""
+    school = teaching_school(row, program)
+    return list(
+        await session.scalars(
+            sa.select(SemesterCourse)
+            .join(Program, Program.id == SemesterCourse.program_id)
+            .where(
+                SemesterCourse.semester == row.semester,
+                SemesterCourse.course_key == row.course_key,
+                sa.func.coalesce(SemesterCourse.teaching_school_id, Program.school_id) == school,
+            )
+        )
+    )
+
+
+async def set_teachers(
+    session: AsyncSession,
+    row: SemesterCourse,
+    program: Program,
+    teachers: list[dict],
+    *,
+    user_id: uuid.UUID,
+    channel: str,
+) -> int:
+    """Save the teachers of a course to all its rows (one per program). The caller checked `can_assign`. A change
+    confirms `row` (not the other programs' rows). Returns how many rows changed."""
+    changed = 0
+    programs = {program.id: program}
+    for r in await group_rows(session, row, program):
+        if teacher_list(r.teachers) == teachers:
+            continue
+        before = teacher_emails(r.teachers)
+        r.teachers = teachers
+        if r.id == row.id:  # another program's copied row stays for its School to confirm
+            r.confirmed = True
+        r.updated_at = datetime.now(UTC)
+        changed += 1
+        if r.program_id not in programs:
+            programs[r.program_id] = await session.get(Program, r.program_id)
+        record(
+            session,
+            user_id=user_id,
+            channel=channel,
+            program=programs[r.program_id],
+            entity=ENTITY,
+            action="edit",
+            summary=f"{r.semester}: changed the teachers of {_describe(r)}",
+            changes={"teachers": [before, [t["email"] for t in teachers]]},
+        )
+    return changed
 
 
 async def _names_of(session: AsyncSession, addresses: set[str]) -> dict[str, str]:
@@ -257,8 +385,17 @@ async def _names_of(session: AsyncSession, addresses: set[str]) -> dict[str, str
     return {email: name for email, name in rows.tuples()}
 
 
-def _teachers(row: SemesterCourse, names: dict[str, str]) -> list[out.ListTeacher]:
-    return [out.ListTeacher(email=e, name=names.get(e)) for e in row.teachers or []]
+def _teachers(value, names: dict[str, str]) -> list[out.ListTeacher]:
+    return [
+        out.ListTeacher(
+            email=t["email"], name=names.get(t["email"]), lang=t.get("lang"), lead=bool(t.get("lead"))
+        )
+        for t in teacher_list(value)
+    ]
+
+
+def _all_emails(rows) -> set[str]:
+    return {e for r in rows for e in teacher_emails(r.teachers)}
 
 
 async def _adders(session: AsyncSession, rows: list[SemesterCourse]) -> dict[uuid.UUID, out.ListTeacher]:
@@ -275,6 +412,8 @@ def course_out(
     names: dict[str, str],
     syllabi: list[out.ListSyllabus] | None = None,
     adders: dict[uuid.UUID, out.ListTeacher] | None = None,
+    *,
+    assign: bool = False,
 ):
     return out.ListCourse(
         id=row.id,
@@ -285,7 +424,9 @@ def course_out(
         credits=row.credits,
         retake=row.retake,
         source=row.source,
-        teachers=_teachers(row, names),
+        teachers=_teachers(row.teachers, names),
+        teaching_school_id=row.teaching_school_id,
+        can_assign=assign,
         confirmed=row.confirmed,
         added_by=(adders or {}).get(row.created_by) if row.created_by else None,
         added_at=row.__dict__.get("created_at"),  # not loaded on a row just added: no lazy load here
@@ -293,9 +434,15 @@ def course_out(
     )
 
 
-async def course_out_one(session: AsyncSession, row: SemesterCourse) -> out.ListCourse:
+async def course_out_one(
+    session: AsyncSession, row: SemesterCourse, principal: Principal | None = None
+) -> out.ListCourse:
+    program = await session.get(Program, row.program_id)
     return course_out(
-        row, await _names_of(session, set(row.teachers or [])), adders=await _adders(session, [row])
+        row,
+        await _names_of(session, _all_emails([row])),
+        adders=await _adders(session, [row]),
+        assign=bool(principal and program and can_assign(principal, teaching_school(row, program))),
     )
 
 
@@ -303,7 +450,9 @@ async def teaches_listed(session: AsyncSession, email: str) -> bool:
     """Whether some course list names this address as a teacher (so its owner may get an account on sign-in)."""
     email = email.casefold()
     found = await session.scalar(
-        sa.select(SemesterCourse.id).where(sa.cast(SemesterCourse.teachers, JSONB).contains([email])).limit(1)
+        sa.select(SemesterCourse.id)
+        .where(sa.cast(SemesterCourse.teachers, JSONB).contains([{"email": email}]))
+        .limit(1)
     )
     return found is not None
 
@@ -367,7 +516,7 @@ async def build(
         ).tuples():
             links[(cid, sid)] = linked
     found = await _found(session, semester, headers=bool(rows))
-    teacher_names = await _names_of(session, {e for r in rows for e in r.teachers or []})
+    teacher_names = await _names_of(session, _all_emails(rows))
     adders = await _adders(session, rows)
 
     matched: dict[uuid.UUID, list[out.ListSyllabus]] = defaultdict(list)  # row id -> its syllabi
@@ -406,7 +555,16 @@ async def build(
                 loaded=bool(prog_rows),
                 can_edit=can_edit(principal, p),
                 draft=sources.get(p.id),
-                courses=[course_out(r, teacher_names, matched.get(r.id, []), adders) for r in prog_rows],
+                courses=[
+                    course_out(
+                        r,
+                        teacher_names,
+                        matched.get(r.id, []),
+                        adders,
+                        assign=can_assign(principal, r.teaching_school_id or p.school_id),
+                    )
+                    for r in prog_rows
+                ],
             )
         for f in found:
             if f.school_id != school.id or f.id in used:
@@ -464,10 +622,13 @@ async def upsert(
     source: str,
     user_id: uuid.UUID,
     channel: str,
-    teachers: list[str] | None = None,
+    teachers: list[dict] | None = None,
+    teaching_school_id: uuid.UUID | None = None,
 ) -> tuple[SemesterCourse, str]:
     """Add a course to the program's list, or update the one with the same code (or title). Returns (row, action).
-    `teachers` None leaves a course's teachers as they are. A person's change also confirms a copied course."""
+    `teachers` None leaves a course's teachers as they are; the caller checked who may set them. A new course that
+    another program already lists (same key, same teaching School) takes that course's teachers. A person's change
+    also confirms a copied course."""
     code, title = _clean(code), _clean(title) or ""
     key = course_key(code, title)
     row = await session.scalar(
@@ -489,11 +650,20 @@ async def upsert(
             retake=retake,
             source=source,
             teachers=teachers or [],
+            teaching_school_id=(
+                teaching_school_id if teaching_school_id and teaching_school_id != program.school_id else None
+            ),
             confirmed=True,
             created_by=user_id,
         )
         session.add(row)
         await session.flush()
+        if teachers:
+            await set_teachers(session, row, program, teachers, user_id=user_id, channel=channel)
+        else:
+            siblings = [r for r in await group_rows(session, row, program) if r.id != row.id and r.teachers]
+            if siblings:
+                row.teachers = teacher_list(siblings[0].teachers)
         record(
             session,
             user_id=user_id,
@@ -511,14 +681,16 @@ async def upsert(
         ("credits", credits),
         ("retake", retake),
     ]
-    if teachers is not None:
-        fields.append(("teachers", teachers))
     for attr, value in fields:
         if getattr(row, attr) != value:
             changes[attr] = [getattr(row, attr), value]
             setattr(row, attr, value)
     if names and row.names != names:
         row.names = names
+    if teachers is not None and teacher_list(row.teachers) != teachers:
+        await set_teachers(session, row, program, teachers, user_id=user_id, channel=channel)
+        if not changes:
+            return row, "update"
     if not changes:
         return row, "same"
     row.confirmed = True
@@ -537,12 +709,24 @@ async def upsert(
 
 
 async def patch(
-    session: AsyncSession, row: SemesterCourse, program: Program, body, *, user_id: uuid.UUID, channel: str
+    session: AsyncSession,
+    row: SemesterCourse,
+    program: Program,
+    body,
+    *,
+    principal: Principal,
+    channel: str,
 ) -> SemesterCourse:
+    """`teachers` are saved to every program's row of the course, by the teaching School's administrator only."""
+    user_id = principal.id
     data = body.model_dump(exclude_unset=True)
     confirm = data.pop("confirmed", None)
-    if "teachers" in data:
-        data["teachers"] = clean_teachers(data["teachers"]) or []
+    teachers = teachers_change(body.teachers, row.teachers) if "teachers" in data else None
+    data.pop("teachers", None)
+    if teachers is not None:
+        ensure_can_assign(principal, teaching_school(row, program))
+    if "teaching_school_id" in data and data["teaching_school_id"] == program.school_id:
+        data["teaching_school_id"] = None
     changes = {}
     for attr, value in data.items():
         if attr in ("code", "title"):
@@ -550,8 +734,11 @@ async def patch(
             if attr == "title" and not value:
                 continue
         if getattr(row, attr) != value:
-            changes[attr] = [getattr(row, attr), value]
+            old = getattr(row, attr)
+            changes[attr] = [str(old), str(value)] if attr == "teaching_school_id" else [old, value]
             setattr(row, attr, value)
+    if teachers is not None:
+        await set_teachers(session, row, program, teachers, user_id=user_id, channel=channel)
     # Editing a copied course confirms it; `confirmed` sets it either way.
     confirmed = confirm if confirm is not None else (True if changes else row.confirmed)
     if confirmed != row.confirmed:
@@ -665,7 +852,7 @@ async def mine(session: AsyncSession, principal: Principal, semester: str) -> li
             .where(
                 SemesterCourse.semester == semester,
                 SemesterCourse.confirmed.is_(True),
-                sa.cast(SemesterCourse.teachers, JSONB).contains([email]),
+                sa.cast(SemesterCourse.teachers, JSONB).contains([{"email": email}]),
             )
             .order_by(SemesterCourse.title)
         )
@@ -696,7 +883,7 @@ async def mine(session: AsyncSession, principal: Principal, semester: str) -> li
         folders[folder.school_id].append(out.MyFolder(path=folder.path, link=link_))
 
     found = await _found(session, semester)
-    names = await _names_of(session, {e for r in rows for e in r.teachers or []})
+    names = await _names_of(session, _all_emails(rows))
     links: dict[tuple[uuid.UUID, uuid.UUID], bool] = {
         (cid, sid): linked
         for cid, sid, linked in (
@@ -731,8 +918,8 @@ async def mine(session: AsyncSession, principal: Principal, semester: str) -> li
                 school_id=school.id,
                 school_name=school.name,
                 intake_mode=school.intake_mode or "drive",
-                leads=bool(row.teachers) and row.teachers[0] == email,
-                teachers=_teachers(row, names),
+                leads=any(t["email"] == email and t.get("lead") for t in teacher_list(row.teachers)),
+                teachers=_teachers(row.teachers, names),
                 syllabi=syllabi,
                 folders=folders.get(school.id, []),
             )
@@ -768,7 +955,8 @@ async def copy_forward(session: AsyncSession, source: str, target: str, *, user_
                 names=r.names,
                 credits=r.credits,
                 retake=r.retake,
-                teachers=list(r.teachers or []),
+                teachers=teacher_list(r.teachers),
+                teaching_school_id=r.teaching_school_id,
                 confirmed=False,
                 source="copy",
                 created_by=user_id,
@@ -970,6 +1158,10 @@ async def file_preview(
             continue
         seen.add((program.id, key))
         current = existing[program.id].get(key)
+        school = (current.teaching_school_id if current else None) or program.school_id
+        if item.teachers is not None and not can_assign(principal, school):
+            item.teachers = None
+            item.warning = "teachers ignored"
         if current is None:
             item.action = "add"
             preview.added += 1
@@ -982,7 +1174,7 @@ async def file_preview(
                 item.credits,
                 item.retake,
             )
-            and (item.teachers is None or item.teachers == (current.teachers or []))
+            and (item.teachers is None or item.teachers == teacher_emails(current.teachers))
         ):
             item.action = "same"
             preview.same += 1
@@ -990,7 +1182,9 @@ async def file_preview(
             item.action = "update"
             preview.updated += 1
         preview.rows.append(item)
-        plan["rows"].append((program, item))
+        # The same addresses as now: keep their streams and leads as they are.
+        keep = current is not None and item.teachers == teacher_emails(current.teachers)
+        plan["rows"].append((program, item, keep))
     for pid, current in existing.items():
         for key, row in current.items():
             if (pid, key) not in seen:
@@ -1012,7 +1206,7 @@ async def file_apply(
 ) -> out.FilePreview:
     preview, plan = await file_preview(session, principal, school_id, semester, text)
     programs = {}
-    for program, item in plan["rows"]:
+    for program, item, keep in plan["rows"]:
         programs[program.id] = program
         if item.action != "same":
             await upsert(
@@ -1025,7 +1219,7 @@ async def file_apply(
                 credits=item.credits,
                 retake=item.retake,
                 source="file",
-                teachers=item.teachers,
+                teachers=as_teachers(item.teachers) if item.teachers is not None and not keep else None,
                 user_id=principal.id,
                 channel=channel,
             )
@@ -1254,3 +1448,340 @@ async def plan_draft(
     # A course already offered for the semester is not offered again among them.
     draft.courses += [u for u in undated if course_key(u.code, u.title) not in seen]
     return draft
+
+
+# ---------------------------------------------------------------- who teaches: search, the teaching School, a load file
+
+
+def _program_ref(p: Program, schools: dict[uuid.UUID, School]) -> out.ProgramRef:
+    school = schools.get(p.school_id)
+    return out.ProgramRef(
+        program_id=p.id,
+        code=p.code,
+        name=p.name,
+        school_id=p.school_id,
+        school_name=school.name if school else "",
+    )
+
+
+async def _context(session: AsyncSession, rows: list[SemesterCourse]):
+    """The programs of these rows, and every School they or their teaching Schools belong to."""
+    programs = {
+        p.id: p
+        for p in await session.scalars(sa.select(Program).where(Program.id.in_({r.program_id for r in rows})))
+    }
+    school_ids = {p.school_id for p in programs.values()} | {
+        r.teaching_school_id for r in rows if r.teaching_school_id
+    }
+    schools = {s.id: s for s in await session.scalars(sa.select(School).where(School.id.in_(school_ids)))}
+    return programs, schools
+
+
+def _grouped(rows: list[SemesterCourse], programs: dict[uuid.UUID, Program]):
+    """Rows by course: (key, teaching School) -> its rows, in the order first seen."""
+    groups: dict[tuple[str, uuid.UUID], list[SemesterCourse]] = {}
+    for r in rows:
+        groups.setdefault((r.course_key, teaching_school(r, programs[r.program_id])), []).append(r)
+    return groups
+
+
+async def search(
+    session: AsyncSession, semester: str, q: str, *, program_id: uuid.UUID | None = None, limit: int = 20
+) -> list[out.SearchHit]:
+    """Courses other programs list this semester whose code or a name holds `q`, one hit per course (key and
+    teaching School), to add to `program_id` with the same code, title and teaching School. A course the program
+    already lists is left out."""
+    q = re.sub(r"\s+", " ", q).strip()
+    if len(q) < 2:
+        return []
+    like = f"%{q}%"
+    query = (
+        sa.select(SemesterCourse)
+        .where(
+            SemesterCourse.semester == semester,
+            sa.or_(
+                SemesterCourse.code.ilike(like),
+                SemesterCourse.title.ilike(like),
+                sa.cast(SemesterCourse.names, sa.Text).ilike(like),
+            ),
+        )
+        .order_by(SemesterCourse.code.nulls_last(), SemesterCourse.title)
+        .limit(500)
+    )
+    if program_id:
+        have = set(
+            await session.scalars(
+                sa.select(SemesterCourse.course_key).where(
+                    SemesterCourse.semester == semester, SemesterCourse.program_id == program_id
+                )
+            )
+        )
+        query = query.where(SemesterCourse.program_id != program_id)
+    else:
+        have = set()
+    rows = [r for r in await session.scalars(query) if r.course_key not in have]
+    if not rows:
+        return []
+    programs, schools = await _context(session, rows)
+    names = await _names_of(session, _all_emails(rows))
+    hits = []
+    for (_, school_id), group in list(_grouped(rows, programs).items())[:limit]:
+        first = next((r for r in group if r.teachers), group[0])
+        hits.append(
+            out.SearchHit(
+                code=first.code,
+                title=first.title,
+                names=first.names or {},
+                credits=first.credits,
+                teaching_school_id=school_id,
+                teaching_school_name=schools[school_id].name if school_id in schools else "",
+                programs=[_program_ref(programs[r.program_id], schools) for r in group],
+                teachers=_teachers(first.teachers, names),
+            )
+        )
+    return hits
+
+
+def _matches(
+    rows, found: list[Found], links: dict[tuple[uuid.UUID, uuid.UUID], bool]
+) -> dict[uuid.UUID, set]:
+    """Row id -> the ids of the syllabi that are its course (a person's word first, then code, title, name)."""
+    result: dict[uuid.UUID, set] = defaultdict(set)
+    for row in rows:
+        names = _row_names(row)
+        for f in found:
+            word = links.get((row.id, f.id))
+            if word or (word is not False and _how(row, names, f)):
+                result[row.id].add(f.id)
+    return result
+
+
+async def _links(session: AsyncSession, row_ids: list[uuid.UUID]) -> dict[tuple[uuid.UUID, uuid.UUID], bool]:
+    if not row_ids:
+        return {}
+    found = await session.execute(
+        sa.select(
+            SemesterCourseLink.semester_course_id,
+            SemesterCourseLink.syllabus_id,
+            SemesterCourseLink.linked,
+        ).where(SemesterCourseLink.semester_course_id.in_(row_ids))
+    )
+    return {(cid, sid): linked for cid, sid, linked in found.tuples()}
+
+
+async def _taught_rows(session: AsyncSession, semester: str, school_id: uuid.UUID) -> list[SemesterCourse]:
+    return list(
+        await session.scalars(
+            sa.select(SemesterCourse)
+            .join(Program, Program.id == SemesterCourse.program_id)
+            .where(
+                SemesterCourse.semester == semester,
+                sa.func.coalesce(SemesterCourse.teaching_school_id, Program.school_id) == school_id,
+            )
+            .order_by(SemesterCourse.retake, SemesterCourse.code.nulls_last(), SemesterCourse.title)
+        )
+    )
+
+
+async def teaching(
+    session: AsyncSession, principal: Principal, semester: str, school_id: uuid.UUID
+) -> out.TeachingOut:
+    """The courses a School teaches this semester, one per course however many programs (of any School) list it,
+    with their teachers: where the School's administrator assigns them. Courses with nobody come first."""
+    visible = await visible_schools(session, principal)
+    if visible is not None and school_id not in visible:
+        raise forbidden("You can see the courses of your own School only")
+    result = out.TeachingOut(semester=semester, school_id=school_id)
+    rows = await _taught_rows(session, semester, school_id)
+    if not rows:
+        return result
+    programs, schools = await _context(session, rows)
+    names = await _names_of(session, _all_emails(rows))
+    matched = _matches(rows, await _found(session, semester), await _links(session, [r.id for r in rows]))
+    assign = can_assign(principal, school_id)
+    for group in _grouped(rows, programs).values():
+        first = next((r for r in group if r.teachers), group[0])
+        result.courses.append(
+            out.TeachingCourse(
+                course_ids=[r.id for r in group],
+                code=first.code,
+                title=first.title,
+                credits=first.credits,
+                programs=[_program_ref(programs[r.program_id], schools) for r in group],
+                teachers=_teachers(first.teachers, names),
+                confirmed=all(r.confirmed for r in group),
+                syllabi=len(set().union(*(matched.get(r.id, set()) for r in group))),
+                can_assign=assign,
+            )
+        )
+    result.courses.sort(key=lambda c: (bool(c.teachers), c.code or "", c.title))
+    result.assigned = sum(1 for c in result.courses if c.teachers)
+    return result
+
+
+async def listed_teachers(session: AsyncSession, syllabus: Syllabus) -> list[str]:
+    """The addresses the semester's list names as teachers of this syllabus's course (confirmed rows only): they
+    may submit it. Empty when the list names nobody for it."""
+    rows = [
+        r
+        for r in await session.scalars(
+            sa.select(SemesterCourse).where(
+                SemesterCourse.semester == syllabus.semester, SemesterCourse.confirmed.is_(True)
+            )
+        )
+        if r.teachers
+    ]
+    if not rows:
+        return []
+    found = await _found(session, syllabus.semester, syllabus_ids=[syllabus.id])
+    if not found:
+        return []
+    # Only a course of the syllabus's own programs, unless a person linked the syllabus to it: a course of the same
+    # title in another School's program does not make its teachers this one's.
+    links = await _links(session, [r.id for r in rows])
+    f = found[0]
+    rows = [r for r in rows if links.get((r.id, f.id)) or r.program_id in f.program_ids]
+    matched = _matches(rows, found, links)
+    return list(dict.fromkeys(e for r in rows if matched.get(r.id) for e in teacher_emails(r.teachers)))
+
+
+_LOAD_COLUMNS = {
+    "code": _COLUMNS["code"],
+    "title": _COLUMNS["title"],
+    "teacher": _COLUMNS["teacher"],
+    "lang": {"lang", "language", "stream", "язык", "язык обучения", "поток", "тіл", "оқыту тілі"},
+    "lead": {"lead", "ведущий", "жетекші"},
+}
+_LANG_WORDS = {
+    "kk": {"kk", "kz", "kaz", "каз", "қаз", "казахский", "қазақ", "қазақша", "kazakh"},
+    "ru": {"ru", "rus", "рус", "русский", "орыс", "russian"},
+    "en": {"en", "eng", "англ", "английский", "ағылшын", "english"},
+}
+
+
+def stream_lang(text: str | None) -> tuple[str | None, bool]:
+    """kk / ru / en from a cell; (None, True) for an empty one, (None, False) for a word it does not know."""
+    word = (text or "").strip().strip(".").casefold()
+    if not word:
+        return None, True
+    for lang, words in _LANG_WORDS.items():
+        if word in words:
+            return lang, True
+    return None, False
+
+
+def parse_load(text: str) -> tuple[list[dict], str | None]:
+    """The rows of a teaching load file (CSV or tab-separated) as dicts with `line`; or an error about the file."""
+    text = text.lstrip("﻿")
+    first = text.split("\n", 1)[0]
+    delimiter = max(("\t", ";", ","), key=first.count)
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    try:
+        header = next(reader)
+    except StopIteration:
+        return [], "The file is empty"
+    columns = []
+    for h in header:
+        key = re.sub(r"\s+", " ", h.strip().strip("﻿").casefold())
+        columns.append(next((c for c, names in _LOAD_COLUMNS.items() if key in names), None))
+    if "teacher" not in columns or not ({"code", "title"} & set(columns)):
+        return [], "The first row must name the columns: a teacher column and a code or title column"
+    rows = []
+    for number, cells in enumerate(reader, start=2):
+        if not any(c.strip() for c in cells):
+            continue
+        row = {"line": number}
+        for col, cell in zip(columns, cells, strict=False):
+            if col:
+                row[col] = cell.strip()
+        rows.append(row)
+    return rows, None
+
+
+async def load_preview(
+    session: AsyncSession, principal: Principal, school_id: uuid.UUID, semester: str, text: str
+) -> tuple[out.LoadPreview, list[tuple[SemesterCourse, list[dict]]]]:
+    """What loading a department's teaching load would change: each course of the file gets exactly the teachers
+    of its rows (one row per stream); courses not in the file keep theirs. Also the changes, for apply."""
+    ensure_can_assign(principal, school_id)
+    raw_rows, error = parse_load(text)
+    if error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, error)
+    rows = await _taught_rows(session, semester, school_id)
+    programs, _ = await _context(session, rows) if rows else ({}, {})
+    by_key = {key: g for (key, _), g in _grouped(rows, programs).items()}
+    by_code = {code_key(g[0].code): g for g in by_key.values() if g[0].code}
+    by_title: dict[str, list[SemesterCourse]] = {}
+    for g in by_key.values():
+        for n in _row_names(g[0]):
+            by_title.setdefault(n, g)
+    names = await _names_of(session, _all_emails(rows))
+    preview = out.LoadPreview()
+    wanted: dict[uuid.UUID, tuple[list[SemesterCourse], list[dict]]] = {}
+    for raw in raw_rows:
+        item = out.LoadRow(line=raw["line"], code=_clean(raw.get("code")), title=_clean(raw.get("title")))
+        item.teachers, bad = emails(raw.get("teacher"))
+        item.lang, lang_ok = stream_lang(raw.get("lang"))
+        item.lead = (raw.get("lead") or "").strip().casefold() in _YES
+        group = None
+        if item.code or item.title:
+            group = (
+                by_key.get(course_key(item.code, item.title or ""))
+                or (by_code.get(code_key(item.code)) if item.code else None)
+                or next((by_title[n] for n in _names(item.title) if n in by_title), None)
+            )
+        if not (item.code or item.title):
+            item.error = "no course"
+        elif group is None:
+            item.error = "not in the list"
+        elif bad or not item.teachers:
+            item.error = "teacher"
+        elif not lang_ok:
+            item.error = "lang"
+        preview.rows.append(item)
+        if item.error or group is None:
+            preview.errors += 1
+            continue
+        _, teachers = wanted.setdefault(group[0].id, (group, []))
+        for i, e in enumerate(item.teachers):
+            if not any(t["email"] == e and t["lang"] == item.lang for t in teachers):
+                teachers.append({"email": e, "lang": item.lang, "lead": item.lead and i == 0})
+    new_names = await _names_of(session, {t["email"] for _, ts in wanted.values() for t in ts} - set(names))
+    names = {**names, **new_names}
+    changes = []
+    for group, teachers in wanted.values():
+        teachers.sort(key=lambda t: not t["lead"])
+        current = teacher_list(next((r for r in group if r.teachers), group[0]).teachers)
+        same = current == teachers
+        preview.courses.append(
+            out.LoadCourse(
+                course_ids=[r.id for r in group],
+                code=group[0].code,
+                title=group[0].title,
+                before=_teachers(current, names),
+                after=_teachers(teachers, names),
+                action="same" if same else "update",
+            )
+        )
+        if same:
+            preview.same += 1
+        else:
+            preview.updated += 1
+            changes.append((group[0], teachers))
+    return preview, changes
+
+
+async def load_apply(
+    session: AsyncSession,
+    principal: Principal,
+    school_id: uuid.UUID,
+    semester: str,
+    text: str,
+    *,
+    channel: str,
+) -> out.LoadPreview:
+    preview, changes = await load_preview(session, principal, school_id, semester, text)
+    for row, teachers in changes:
+        program = await session.get(Program, row.program_id)
+        await set_teachers(session, row, program, teachers, user_id=principal.id, channel=channel)
+    return preview
