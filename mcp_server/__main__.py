@@ -29,6 +29,51 @@ from mcp_server.catalog import TIERS, build_tools
 from mcp_server.client import ApiClient
 from mcp_server.server import build_server
 
+# What a person can give an app. Only reading is required to use this server at all; writing is offered too, so a
+# client that asks for what the server lists (as Claude does, from the resource metadata) asks for both, and the person
+# picks on the consent screen. Listing only `mcp:read` meant no client ever asked for writing, and the backend never
+# grants more than was asked.
+REQUIRED_SCOPES = ["mcp:read"]
+OFFERED_SCOPES = ["mcp:read", "mcp:write"]
+
+
+def http_app(server, *, api_url: str, public_url: str, issuer: str | None, host: str, port: int):
+    """The Starlette app of HTTP mode: the tools at /mcp behind the backend's OAuth, and the resource metadata."""
+    from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
+    from mcp.server.auth.settings import AuthSettings
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    from mcp_server.auth import BackendTokenVerifier
+
+    public = public_url.rstrip("/")
+    issuer = (issuer or api_url.rsplit("/api/", 1)[0]).rstrip("/")
+    resource = f"{public}/mcp"
+    app = server.streamable_http_app(
+        host=host,
+        stateless_http=True,  # no session to lose when this server restarts or runs twice
+        token_verifier=BackendTokenVerifier(f"{api_url.rstrip('/')}/oauth/introspect"),
+        auth=AuthSettings(
+            issuer_url=issuer,
+            resource_server_url=resource,
+            required_scopes=REQUIRED_SCOPES,
+            # Our tokens only work on our own API, so the audience check adds nothing here.
+            validate_token_resource=False,
+        ),
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[urlsplit(public).netloc, f"127.0.0.1:{port}", f"localhost:{port}"],
+            allowed_origins=[public, "https://claude.ai", "https://chatgpt.com"],
+        ),
+    )
+    # The SDK lists only the required scopes in the resource metadata; list every scope offered instead.
+    path = urlsplit(str(build_resource_metadata_url(resource))).path
+    offered = create_protected_resource_routes(
+        resource_url=resource, authorization_servers=[issuer], scopes_supported=OFFERED_SCOPES
+    )
+    routes = app.router.routes
+    at = next(i for i, r in enumerate(routes) if getattr(r, "path", None) == path)
+    routes[at : at + 1] = offered
+    return app
+
 
 def _names(value: str | None) -> set[str]:
     return {n.strip() for n in (value or "").split(",") if n.strip()}
@@ -73,29 +118,14 @@ async def _run(args: argparse.Namespace) -> None:
                 await server.run(read, write, server.create_initialization_options())
         else:
             import uvicorn
-            from mcp.server.auth.settings import AuthSettings
-            from mcp.server.transport_security import TransportSecuritySettings
 
-            from mcp_server.auth import BackendTokenVerifier
-
-            public = args.public_url.rstrip("/")
-            issuer = (args.issuer or args.api_url.rsplit("/api/", 1)[0]).rstrip("/")
-            host = urlsplit(public).netloc
-            app = server.streamable_http_app(
+            app = http_app(
+                server,
+                api_url=args.api_url,
+                public_url=args.public_url,
+                issuer=args.issuer,
                 host=args.host,
-                stateless_http=True,  # no session to lose when this server restarts or runs twice
-                token_verifier=BackendTokenVerifier(f"{args.api_url.rstrip('/')}/oauth/introspect"),
-                auth=AuthSettings(
-                    issuer_url=issuer,
-                    resource_server_url=f"{public}/mcp",
-                    required_scopes=["mcp:read"],
-                    # Our tokens only work on our own API, so the audience check adds nothing here.
-                    validate_token_resource=False,
-                ),
-                transport_security=TransportSecuritySettings(
-                    allowed_hosts=[host, f"127.0.0.1:{args.port}", f"localhost:{args.port}"],
-                    allowed_origins=[public, "https://claude.ai", "https://chatgpt.com"],
-                ),
+                port=args.port,
             )
             await uvicorn.Server(
                 uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")

@@ -196,6 +196,33 @@ async def test_http_mode_calls_the_api_with_each_persons_own_token(spec):
     await client.aclose()
 
 
+def test_http_mode_offers_writing_but_requires_only_reading(spec):
+    """Clients ask for the scopes the resource metadata lists. Listing only reading meant nobody could connect with
+    write access, since the backend never grants more than was asked."""
+    from starlette.testclient import TestClient
+
+    from mcp_server.__main__ import http_app
+    from mcp_server.server import build_server
+
+    server = build_server(catalog.build_tools(spec, "write"), _client(lambda r: httpx.Response(200, json={})))
+    app = http_app(
+        server,
+        api_url="http://api.test/api/v1",
+        public_url="https://syllabus.test",
+        issuer=None,
+        host="127.0.0.1",
+        port=8765,
+    )
+    with TestClient(app, base_url="https://syllabus.test") as http:
+        meta = http.get("/.well-known/oauth-protected-resource/mcp").json()
+        assert meta["resource"] == "https://syllabus.test/mcp"
+        assert [s.rstrip("/") for s in meta["authorization_servers"]] == ["http://api.test"]
+        assert meta["scopes_supported"] == ["mcp:read", "mcp:write"]
+        no_token = http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert no_token.status_code == 401
+        assert "oauth-protected-resource/mcp" in no_token.headers["www-authenticate"]
+
+
 async def test_an_ended_connection_tells_the_model_to_connect_again(spec):
     tools = {t.name: t for t in catalog.build_tools(spec, "read")}
     client = _client(lambda r: httpx.Response(401, json={"detail": "Invalid or expired token"}))
