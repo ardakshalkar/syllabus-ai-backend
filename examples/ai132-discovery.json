@@ -1,0 +1,157 @@
+{
+  "mode": "offline",
+  "documents": [
+    {
+      "path": "Algorithms.docx",
+      "extractor": "offline-lines",
+      "status": "syllabus",
+      "evidence": [
+        "learning outcomes",
+        "weekly plan",
+        "assessment tasks",
+        "multiple syllabus sections"
+      ],
+      "language": "English",
+      "headings": [
+        "Course information",
+        "Learning outcomes",
+        "Weekly plan",
+        "Assessment"
+      ],
+      "sections": {
+        "course_info": "Synthetic demonstration course",
+        "outcomes": "LO1: Explain the core concepts",
+        "content": "Week 1: Introduction",
+        "assessment": "Exam 100% LO1"
+      },
+      "outcomes": [
+        {
+          "code": "LO1",
+          "text": "LO1: Explain the core concepts"
+        }
+      ],
+      "weeks": [
+        {
+          "number": 1,
+          "text": "Week 1: Introduction"
+        }
+      ],
+      "assessments": [
+        {
+          "text": "Exam 100% LO1",
+          "weight": 100.0,
+          "outcomes": [
+            "LO1"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "syllabus.docx",
+      "extractor": "offline-lines",
+      "status": "needs_review",
+      "evidence": [],
+      "language": "English",
+      "headings": [],
+      "sections": {},
+      "outcomes": [],
+      "weeks": [],
+      "assessments": []
+    },
+    {
+      "path": "Fall 2026/Physics/English/course.docx",
+      "extractor": "offline-lines",
+      "status": "syllabus",
+      "evidence": [
+        "learning outcomes",
+        "weekly plan",
+        "assessment tasks",
+        "multiple syllabus sections"
+      ],
+      "language": "English",
+      "headings": [
+        "Course information",
+        "Learning outcomes",
+        "Weekly plan",
+        "Assessment"
+      ],
+      "sections": {
+        "course_info": "Synthetic demonstration course",
+        "outcomes": "LO1: Explain the core concepts",
+        "content": "Week 1: Introduction",
+        "assessment": "Exam 100% LO1"
+      },
+      "outcomes": [
+        {
+          "code": "LO1",
+          "text": "LO1: Explain the core concepts"
+        }
+      ],
+      "weeks": [
+        {
+          "number": 1,
+          "text": "Week 1: Introduction"
+        }
+      ],
+      "assessments": [
+        {
+          "text": "Exam 100% LO1",
+          "weight": 100.0,
+          "outcomes": [
+            "LO1"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "School/Program/Year 1/Teacher/material.docx",
+      "extractor": "offline-lines",
+      "status": "syllabus",
+      "evidence": [
+        "learning outcomes",
+        "weekly plan",
+        "assessment tasks",
+        "multiple syllabus sections"
+      ],
+      "language": "English",
+      "headings": [
+        "Course information",
+        "Learning outcomes",
+        "Weekly plan",
+        "Assessment"
+      ],
+      "sections": {
+        "course_info": "Synthetic demonstration course",
+        "outcomes": "LO1: Explain the core concepts",
+        "content": "Week 1: Introduction",
+        "assessment": "Exam 100% LO1"
+      },
+      "outcomes": [
+        {
+          "code": "LO1",
+          "text": "LO1: Explain the core concepts"
+        }
+      ],
+      "weeks": [
+        {
+          "number": 1,
+          "text": "Week 1: Introduction"
+        }
+      ],
+      "assessments": [
+        {
+          "text": "Exam 100% LO1",
+          "weight": 100.0,
+          "outcomes": [
+            "LO1"
+          ]
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "syllabus": 3,
+    "needs_review": 1,
+    "unreadable": 0
+  }
+}
