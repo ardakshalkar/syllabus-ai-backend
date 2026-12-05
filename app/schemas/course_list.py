@@ -40,7 +40,7 @@ class ListTeacher(Schema):
     lead: bool = False
 
 
-class ProgramRef(Schema):
+class CourseProgramRef(Schema):
     program_id: uuid.UUID
     code: str | None
     name: str
@@ -267,7 +267,7 @@ class SearchHit(Schema):
     credits: float | None
     teaching_school_id: uuid.UUID
     teaching_school_name: str
-    programs: list[ProgramRef] = []
+    programs: list[CourseProgramRef] = []
     teachers: list[ListTeacher] = []
 
 
@@ -278,7 +278,7 @@ class TeachingCourse(Schema):
     code: str | None
     title: str
     credits: float | None
-    programs: list[ProgramRef] = []
+    programs: list[CourseProgramRef] = []
     teachers: list[ListTeacher] = []
     confirmed: bool = True  # false while any of its rows is a copy the School has not confirmed
     syllabi: int = 0  # syllabi found for it, in any of its programs

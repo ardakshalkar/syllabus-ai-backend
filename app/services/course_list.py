@@ -1453,9 +1453,9 @@ async def plan_draft(
 # ---------------------------------------------------------------- who teaches: search, the teaching School, a load file
 
 
-def _program_ref(p: Program, schools: dict[uuid.UUID, School]) -> out.ProgramRef:
+def _program_ref(p: Program, schools: dict[uuid.UUID, School]) -> out.CourseProgramRef:
     school = schools.get(p.school_id)
-    return out.ProgramRef(
+    return out.CourseProgramRef(
         program_id=p.id,
         code=p.code,
         name=p.name,
