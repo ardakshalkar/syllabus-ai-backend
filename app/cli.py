@@ -115,7 +115,10 @@ async def _setup_schools() -> None:
         )
         if not active_rubric:
             first_rubric = await session.scalar(
-                sa.select(RubricVersion).order_by(RubricVersion.imported_at.desc()).limit(1)
+                sa.select(RubricVersion)
+                .where(RubricVersion.is_draft.is_(False))
+                .order_by(RubricVersion.imported_at.desc())
+                .limit(1)
             )
             if first_rubric:
                 first_rubric.is_active = True

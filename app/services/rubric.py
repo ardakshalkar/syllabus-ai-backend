@@ -75,32 +75,28 @@ class RubricExistsError(Exception):
     pass
 
 
-async def import_rubric(session: AsyncSession, path: Path, *, activate: bool = True) -> RubricVersion:
+def check_rules(data: RubricFile) -> None:
     from app.ai.checks.technical import RULES
 
-    data = RubricFile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))  # noqa: ASYNC240 (CLI only)
-    if await session.scalar(select(RubricVersion).where(RubricVersion.code == data.code)):
-        raise RubricExistsError(f"rubric {data.code} already imported; publish changes under a new code")
     for p in data.principles:
         for c in p.criteria:
             if c.rule and c.rule not in RULES:
                 raise ValueError(f"unknown rule '{c.rule}' (known: {', '.join(sorted(RULES))})")
 
-    texts: dict[str, CriterionTexts] = {}
-    if texts_path(path).exists():
-        texts_file = read_texts(texts_path(path))
-        if texts_file.rubric != data.code:
-            raise ValueError(f"{texts_path(path).name} is for rubric {texts_file.rubric}, not {data.code}")
-        texts = texts_file.criteria
 
-    rubric = RubricVersion(code=data.code, title=data.title, is_active=False)
-    session.add(rubric)
-    await session.flush()
-    for p in data.principles:
+async def _add_principles(
+    session: AsyncSession,
+    rubric: RubricVersion,
+    principles: list[_PrincipleIn],
+    texts: list[list[CriterionTexts | None]],
+) -> None:
+    """Principles and criteria under `rubric`, numbered by their place: criterion i of principle n is `n.i`.
+    `texts[p][c]` goes with criterion c of principle p, so it moves with the criterion, not with its number."""
+    for p, principle_texts in zip(principles, texts, strict=True):
         principle = Principle(rubric_version_id=rubric.id, number=p.number, name=p.name)
         session.add(principle)
         await session.flush()
-        for i, c in enumerate(p.criteria, start=1):
+        for i, (c, t) in enumerate(zip(p.criteria, principle_texts, strict=True), start=1):
             session.add(
                 Criterion(
                     rubric_version_id=rubric.id,
@@ -113,15 +109,44 @@ async def import_rubric(session: AsyncSession, path: Path, *, activate: bool = T
                     required_context=c.required_context,
                     guidance=c.guidance,
                     critical=c.critical,
-                    texts=texts[f"{p.number}.{i}"].model_dump() if f"{p.number}.{i}" in texts else None,
+                    texts=t.model_dump() if t else None,
                 )
             )
     await session.flush()
+
+
+async def activate_version(session: AsyncSession, rubric: RubricVersion) -> None:
+    """Make `rubric` the version every new check, in every School, is judged against. Checks already created
+    keep the version they were created with."""
+    await session.execute(update(RubricVersion).where(RubricVersion.id != rubric.id).values(is_active=False))
+    rubric.is_active = True
+    rubric.is_draft = False
+
+
+async def import_rubric(session: AsyncSession, path: Path, *, activate: bool = True) -> RubricVersion:
+    data = RubricFile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))  # noqa: ASYNC240 (CLI only)
+    if await session.scalar(select(RubricVersion).where(RubricVersion.code == data.code)):
+        raise RubricExistsError(f"rubric {data.code} already imported; publish changes under a new code")
+    check_rules(data)
+
+    texts: dict[str, CriterionTexts] = {}
+    if texts_path(path).exists():
+        texts_file = read_texts(texts_path(path))
+        if texts_file.rubric != data.code:
+            raise ValueError(f"{texts_path(path).name} is for rubric {texts_file.rubric}, not {data.code}")
+        texts = texts_file.criteria
+
+    rubric = RubricVersion(code=data.code, title=data.title, is_active=False)
+    session.add(rubric)
+    await session.flush()
+    await _add_principles(
+        session,
+        rubric,
+        data.principles,
+        [[texts.get(f"{p.number}.{i}") for i in range(1, len(p.criteria) + 1)] for p in data.principles],
+    )
     if activate:
-        await session.execute(
-            update(RubricVersion).where(RubricVersion.id != rubric.id).values(is_active=False)
-        )
-        rubric.is_active = True
+        await activate_version(session, rubric)
     return rubric
 
 
