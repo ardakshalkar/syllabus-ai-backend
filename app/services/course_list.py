@@ -23,11 +23,13 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import sqlalchemy as sa
 from fastapi import HTTPException, status
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import raiseload
 
 from app.auth.rbac import Principal, forbidden, manages_school
 from app.enums import Role
@@ -134,15 +136,39 @@ class Found:
         )
 
 
+# The header table is a syllabus's first table, within its first couple of thousand characters in every
+# syllabus seen; more than that is never read, so the semester's whole documents are not fetched for it.
+HEADER_TEXT_CHARS = 8000
+
+
+async def _header_text(version_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """The beginning of each version's extracted text, where `syllabus_header` looks.
+
+    The course list and the Syllabus collection screen read this for every syllabus of the semester, so
+    loading whole extracted documents (sections, outcomes, weeks: ~65 KB each) made them slow to open."""
+    from app.documents import ExtractedDocument
+
+    if not version_ids:
+        return {}
+    pipeline: list[dict[str, Any]] = [
+        {"$match": {"version_id": {"$in": version_ids}}},
+        {
+            "$project": {
+                "_id": 0,
+                "version_id": 1,
+                "text": {"$substrCP": [{"$ifNull": ["$content.raw_text", ""]}, 0, HEADER_TEXT_CHARS]},
+            }
+        },
+    ]
+    collection = ExtractedDocument.get_pymongo_collection()
+    return {d["version_id"]: d["text"] async for d in await collection.aggregate(pipeline)}
+
+
 async def _found(
     session: AsyncSession, semester: str, *, headers: bool = True, syllabus_ids: list[uuid.UUID] | None = None
 ) -> list[Found]:
     """`headers`: read each syllabus's header table (from Mongo); not needed while the semester has no list.
     `syllabus_ids`: only these syllabi."""
-    from beanie.operators import In
-
-    from app.documents import ExtractedDocument
-
     rows = (
         await session.execute(
             sa.select(
@@ -185,10 +211,7 @@ async def _found(
         ).tuples():
             linked[cid].append(pid)
     versions = [r[7] for r in rows if r[7]] if headers else []
-    docs = (
-        await ExtractedDocument.find(In(ExtractedDocument.version_id, versions)).to_list() if versions else []
-    )
-    text = {d.version_id: d.content.raw_text for d in docs}
+    text = await _header_text(versions)
 
     result = []
     for sid, language, cid, name, discipline, pid, school_id, vid in rows:
@@ -492,7 +515,13 @@ async def build(
         return result
 
     programs_by_school: dict[uuid.UUID, list[Program]] = defaultdict(list)
-    for p in await session.scalars(sa.select(Program).where(Program.school_id.in_([s.id for s in schools]))):
+    # Only the programs' own columns: their outcomes, disciplines and passports load eagerly by default,
+    # thousands of rows a list never shows, and they made the Syllabus collection screen slow to open.
+    for p in await session.scalars(
+        sa.select(Program)
+        .where(Program.school_id.in_([s.id for s in schools]))
+        .options(raiseload(Program.outcomes), raiseload(Program.disciplines), raiseload(Program.passports))
+    ):
         programs_by_school[p.school_id].append(p)
 
     # Every row of the semester: a syllabus of a shown School may fill a course of any School's list.
