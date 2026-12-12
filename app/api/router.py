@@ -15,6 +15,7 @@ from app.api import (
     notifications,
     oauth,
     precheck,
+    rubric_admin,
     semesters,
     sessions,
     study_plans,
@@ -25,6 +26,7 @@ from app.api import (
 api_router = APIRouter()
 for module in (
     admin,
+    rubric_admin,
     me,
     auth,
     catalog,

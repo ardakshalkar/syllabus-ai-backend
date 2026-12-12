@@ -122,7 +122,7 @@ async def professors(_: CurrentUser, session: DbSession):
 
 @router.get("/rubric", response_model=RubricOut)
 async def rubric(_: CurrentUser, session: DbSession, code: str | None = None):
-    query = sa.select(RubricVersion)
+    query = sa.select(RubricVersion).where(RubricVersion.is_draft.is_(False))  # drafts: /admin/rubric only
     query = (
         query.where(RubricVersion.code == code) if code else query.where(RubricVersion.is_active.is_(True))
     )

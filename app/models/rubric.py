@@ -14,6 +14,9 @@ class RubricVersion(UUIDPk, Base):
     code: Mapped[str] = mapped_column(sa.String(40), unique=True)
     title: Mapped[str] = mapped_column(sa.String(200))
     is_active: Mapped[bool] = mapped_column(default=False)
+    # A version an administrator is still editing (/admin/rubric). Never checked against, never shown to anyone
+    # but administrators; activating it ends the draft, and from then on only `critical` and `texts` may change.
+    is_draft: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
     imported_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), server_default=sa.func.now())
 
     principles: Mapped[list["Principle"]] = relationship(order_by="Principle.number", lazy="selectin")
