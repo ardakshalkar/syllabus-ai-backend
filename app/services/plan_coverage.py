@@ -37,7 +37,7 @@ from app.models import (
 )
 from app.schemas import plan_coverage as out
 from app.services.program_links import normalize_name
-from app.services.study_plans import PlanIndex, code_key, syllabus_header, trusted
+from app.services.study_plans import PlanIndex, ProgramNames, code_key, syllabus_header, trusted
 
 _FALL = re.compile(r"\b(fall|autumn|осень|күз)\b\D*(\d{4})", re.IGNORECASE)
 _SPRING = re.compile(r"\b(spring|весна|көктем)\b\D*(\d{4})", re.IGNORECASE)
@@ -228,6 +228,7 @@ async def coverage(session: AsyncSession, principal: Principal, semester: str) -
             current.append((plan, year, program))
     by_key = await _found(session, semester, PlanIndex(plans)) if current else {}
 
+    names = await ProgramNames.load(session)
     grouped: dict[uuid.UUID | None, dict[str, out.CoverageProgram]] = defaultdict(dict)
     for plan, year, program in sorted(current, key=lambda r: (r[0].program_code, -(r[0].intake_year or 0))):
         school_id = program.school_id if program else None
@@ -236,7 +237,7 @@ async def coverage(session: AsyncSession, principal: Principal, semester: str) -
             row = out.CoverageProgram(
                 program_id=program.id if program else None,
                 program_code=plan.program_code,
-                program_name=(program.name if program else None) or plan.program_name,
+                program_name=(program.name if program else None) or names.of(plan),
             )
             grouped[school_id][plan.program_code] = row
         row.plans.append(_plan_row(plan, year, term, by_key))

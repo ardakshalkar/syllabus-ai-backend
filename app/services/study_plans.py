@@ -11,7 +11,7 @@ from __future__ import annotations
 import difflib
 import re
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -39,6 +39,75 @@ _LOOKALIKE = str.maketrans("асекорхву", "acekopxby")  # Cyrillic letter
 def code_key(code: str | None) -> str:
     """A course code compared loosely: no spaces or dashes, any case, Cyrillic look-alikes made Latin."""
     return re.sub(r"[\W_]+", "", (code or "").casefold().translate(_LOOKALIKE))
+
+
+# ---------------------------------------------------------------- program names and search
+
+
+def _own_name(plan: StudyPlan) -> str | None:
+    """The plan's program name, unless it is only the code again (the advisor's files have such plans)."""
+    name = (plan.program_name or "").strip()
+    return name if name and normalize_code(name) != plan.program_code else None
+
+
+@dataclass
+class ProgramNames:
+    """What to call each plan's program: the plan's own name; else the name most plans of the same code carry;
+    else the program's name in the catalog."""
+
+    siblings: dict[str, str]
+    catalog: dict[str, Program]
+
+    @classmethod
+    async def load(cls, session: AsyncSession) -> ProgramNames:
+        tally: dict[str, Counter[str]] = defaultdict(Counter)
+        rows = await session.execute(
+            sa.select(StudyPlan.program_code, StudyPlan.program_name).order_by(
+                StudyPlan.intake_year.desc().nulls_last(), StudyPlan.id
+            )
+        )
+        for code, name in rows.tuples():
+            if name and name.strip() and normalize_code(name) != code:
+                tally[code][name.strip()] += 1
+        programs = await session.scalars(
+            sa.select(Program).where(Program.code.in_(sa.select(StudyPlan.program_code)))
+        )
+        return cls(
+            {code: names.most_common(1)[0][0] for code, names in tally.items()},
+            {p.code: p for p in programs.unique() if p.code},
+        )
+
+    def of(self, plan: StudyPlan) -> str | None:
+        if name := _own_name(plan) or self.siblings.get(plan.program_code):
+            return name
+        program = self.catalog.get(plan.program_code)
+        return ((program.titles or {}).get("en") or program.name) if program else None
+
+    def every(self, plan: StudyPlan) -> list[str]:
+        """Every name the program can be searched by, in any language."""
+        program = self.catalog.get(plan.program_code)
+        names = [self.of(plan), *([program.name, *(program.titles or {}).values()] if program else [])]
+        return [n for n in names if n]
+
+
+def search(plans: list[StudyPlan], names: ProgramNames, text: str) -> list[tuple[StudyPlan, list[str]]]:
+    """Plans whose program matches the text, then plans that only have a course matching it, with those courses."""
+    wanted = text.strip().casefold()
+    code = normalize_code(text) or ""
+    by_program: list[tuple[StudyPlan, list[str]]] = []
+    by_course: list[tuple[StudyPlan, list[str]]] = []
+    for plan in plans:
+        if (code and code in plan.program_code) or any(wanted in n.casefold() for n in names.every(plan)):
+            by_program.append((plan, []))
+            continue
+        found = [
+            c.title or c.code or ""
+            for c in plan.courses
+            if any(wanted in v.casefold() for v in (c.title, c.code, *(c.names or {}).values()) if v)
+        ]
+        if found:
+            by_course.append((plan, list(dict.fromkeys(found))))
+    return by_program + by_course
 
 
 # ---------------------------------------------------------------- reading a syllabus header

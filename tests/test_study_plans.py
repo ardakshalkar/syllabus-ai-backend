@@ -181,6 +181,47 @@ async def test_drafts_wait_for_a_school_administrator_and_schools_stay_apart(ref
     assert advisor_only.status_code == 422
 
 
+async def test_a_missing_program_name_comes_from_the_other_plans_or_the_catalog(ref, client_for):
+    await _program(ref, "6B05201", "economics")
+    plans = []
+    for n, (code, name) in enumerate(
+        [
+            ("6B04203", "Jurisprudence"),
+            ("6B04203", "6B04203"),
+            ("6B04203", None),
+            ("6B05201", None),
+            ("6B09999", None),
+        ]
+    ):
+        plans += _export(code, program_name=name, platonus_curriculum_id=2000 + n)["plans"]
+    provost = client_for(ref["users"]["provost"])
+    await provost.post("/study-plans/import", json={"plans": plans})
+    listed = (await provost.get("/study-plans")).json()
+    assert sorted((p["program_code"], p["program_name"]) for p in listed if p["program_name"]) == [
+        ("6B04203", "Jurisprudence"),
+        ("6B04203", "Jurisprudence"),
+        ("6B04203", "Jurisprudence"),
+        ("6B05201", "Program 6B05201"),
+    ]
+    assert len((await provost.get("/study-plans?q=jurisprudence")).json()) == 3
+
+
+async def test_search_puts_programs_first_and_names_the_course_that_matched(ref, client_for):
+    finance = _export("6B04103", program_name="Finance", platonus_curriculum_id=1)["plans"]
+    finance[0]["courses"].append(
+        _course("Mar 2201", "Principles of Marketing", names={"ru": "Основы маркетинга"})
+    )
+    marketing = _export("6B04199", program_name="Marketing", platonus_curriculum_id=2)["plans"]
+    provost = client_for(ref["users"]["provost"])
+    await provost.post("/study-plans/import", json={"plans": finance + marketing})
+    found = (await provost.get("/study-plans?q=marketing")).json()
+    assert [(p["program_name"], p["matched_courses"]) for p in found] == [
+        ("Marketing", []),
+        ("Finance", ["Principles of Marketing"]),
+    ]
+    assert [p["program_name"] for p in (await provost.get("/study-plans?q=маркетинг")).json()] == ["Finance"]
+
+
 async def test_editing_courses_and_filtering(ref, client_for):
     provost = client_for(ref["users"]["provost"])
     await provost.post("/study-plans/import", json=_export())
