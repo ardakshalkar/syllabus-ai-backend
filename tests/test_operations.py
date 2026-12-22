@@ -6,8 +6,8 @@ import sqlalchemy as sa
 
 from app.db import pg
 from app.documents import DOCUMENT_MODELS
-from app.enums import CheckKind, RunStatus, SessionScope
-from app.models import AssessmentRun, Base, CheckSession
+from app.enums import AiStatus, CheckKind, RunStatus, SessionScope
+from app.models import AssessmentRun, Base, CheckSession, Syllabus
 from app.services import checks, sessions
 from app.storage.files import tmp_dir
 from seed.samples import sample_syllabus
@@ -262,3 +262,33 @@ def _principal(user):
     from app.auth.rbac import Principal
 
     return Principal.of(user)
+
+
+async def test_a_finding_is_never_counted_in_more_syllabi_than_were_checked(ref, client_for):
+    """Nazerke saw "12 of 11": the findings counted a syllabus the checked total leaves out."""
+    await _three_checked_syllabi(ref, client_for)
+    provost = client_for(ref["users"]["provost"])
+    params = {"semester": "Fall 2026"}
+    for left_out in (
+        {"excluded_at": datetime.now(UTC)},
+        {"drive_missing_at": datetime.now(UTC)},
+        {"inclusion": "excluded"},
+        {"ai_status": AiStatus.cannot_check},
+    ):
+        before = (await provost.get("/analysis", params=params)).json()
+        flagged = before["issues"][0]
+        assert (before["totals"]["checked"], flagged["syllabi"]) == (3, 2)
+        async with pg.session_scope() as session:
+            syllabus = await session.scalar(sa.select(Syllabus).where(Syllabus.issues > 0).limit(1))
+            kept = {key: getattr(syllabus, key) for key in left_out}
+            for key, value in left_out.items():
+                setattr(syllabus, key, value)
+        after = (await provost.get("/analysis", params=params)).json()
+        assert after["totals"]["checked"] == 2, left_out
+        assert max(i["syllabi"] for i in after["issues"]) == 1, left_out
+        heatmap = (await provost.get("/analytics/heatmap", params=params)).json()
+        assert sum(r["syllabi_checked"] for r in heatmap["rows"]) == 2, left_out
+        async with pg.session_scope() as session:
+            syllabus = await session.get(Syllabus, syllabus.id)
+            for key, value in kept.items():
+                setattr(syllabus, key, value)

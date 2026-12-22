@@ -23,10 +23,20 @@ from app.models import (
 )
 
 
+def in_analysis() -> list[sa.ColumnElement[bool]]:
+    """Syllabi the Analysis page speaks about: not left out of the semester, and still in their Drive folder."""
+    return [
+        Syllabus.drive_missing_at.is_(None),
+        Syllabus.inclusion == "active",
+        Syllabus.excluded_at.is_(None),
+    ]
+
+
 def _latest_runs(
     principal: Principal, semester: str, school_id: uuid.UUID | None, program_id: uuid.UUID | None
 ):
-    """Latest completed run of each visible syllabus's current version."""
+    """Latest completed run of each visible syllabus that counts as checked (analysis._bucket): the counts made from
+    these are shown "of" the checked ones, so they must never include a syllabus that number leaves out."""
     query = (
         sa.select(
             AssessmentRun.id.label("run_id"),
@@ -47,6 +57,9 @@ def _latest_runs(
             AssessmentRun.status == RunStatus.completed,
             Syllabus.semester == semester,
             syllabus_filter(principal),
+            *in_analysis(),
+            Syllabus.ai_status.in_([AiStatus.checked, AiStatus.needs_revision]),
+            Syllabus.issues.is_not(None),
         )
         .distinct(Syllabus.id)
         .order_by(Syllabus.id, AssessmentRun.completed_at.desc())
