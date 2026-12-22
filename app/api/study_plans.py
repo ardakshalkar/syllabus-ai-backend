@@ -56,12 +56,22 @@ async def _school_ids(session, plans: list[StudyPlan]) -> dict[uuid.UUID, uuid.U
     return {pid: sid for pid, sid in rows.tuples()}
 
 
-def _summary(plan: StudyPlan, principal: Principal, schools: dict) -> dict:
+def _summary(
+    plan: StudyPlan,
+    principal: Principal,
+    schools: dict,
+    names: sp.ProgramNames,
+    matched_courses: list[str] | None = None,
+) -> dict:
     data = PlanSummary.model_validate(
         {
             **{
-                k: getattr(plan, k) for k in PlanSummary.model_fields if k not in ("course_count", "can_edit")
+                k: getattr(plan, k)
+                for k in PlanSummary.model_fields
+                if k not in ("course_count", "can_edit", "matched_courses")
             },
+            "program_name": names.of(plan),
+            "matched_courses": matched_courses or [],
             "course_count": len(plan.courses),
             "can_edit": manages_school(principal, schools.get(plan.program_id)),
         }
@@ -71,7 +81,7 @@ def _summary(plan: StudyPlan, principal: Principal, schools: dict) -> dict:
 
 async def _out(session, plan: StudyPlan, principal: Principal) -> PlanOut:
     schools = await _school_ids(session, [plan])
-    base = _summary(plan, principal, schools)
+    base = _summary(plan, principal, schools, await sp.ProgramNames.load(session))
     return PlanOut(
         **base,
         source_file=plan.source_file,
@@ -128,25 +138,11 @@ async def list_plans(
         query = query.where(StudyPlan.intake_year == intake_year)
     if plan_status:
         query = query.where(StudyPlan.status == plan_status)
-    if q and q.strip():
-        like = f"%{q.strip().lower()}%"
-        in_course = sa.exists().where(
-            StudyPlanCourse.plan_id == StudyPlan.id,
-            sa.or_(
-                sa.func.lower(StudyPlanCourse.title).like(like),
-                sa.func.lower(StudyPlanCourse.code).like(like),
-            ),
-        )
-        query = query.where(
-            sa.or_(
-                sa.func.lower(StudyPlan.program_code).like(like),
-                sa.func.lower(StudyPlan.program_name).like(like),
-                in_course,
-            )
-        )
     plans = list((await session.scalars(query)).unique())
+    names = await sp.ProgramNames.load(session)
+    found = sp.search(plans, names, q) if q and q.strip() else [(p, []) for p in plans]
     schools = await _school_ids(session, plans)
-    return [_summary(p, principal, schools) for p in plans]
+    return [_summary(p, principal, schools, names, courses) for p, courses in found]
 
 
 @router.post("/study-plans/match", response_model=MatchOut)
@@ -158,13 +154,14 @@ async def match_course(body: MatchIn, _: CurrentUser, session: DbSession):
 
 async def _match_out(session, index, code, title, credits) -> dict:
     best = sp.programs_of(index.match(code=code, title=title, credits=credits))
+    names = await sp.ProgramNames.load(session)
     out = []
     for m in sorted(best.values(), key=lambda m: (m.how != "code", m.plan.program_code)):
         out.append(
             PlanCourseMatch(
                 program_code=m.plan.program_code,
                 program_id=m.plan.program_id,
-                program_name=m.plan.program_name,
+                program_name=names.of(m.plan),
                 plan_id=m.plan.id,
                 intake_year=m.plan.intake_year,
                 how=m.how,

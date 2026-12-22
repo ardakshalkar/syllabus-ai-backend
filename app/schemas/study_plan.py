@@ -62,6 +62,8 @@ class PlanSummary(Schema):
     course_count: int
     updated_at: datetime
     can_edit: bool
+    # In a search: the courses that matched, when the program itself did not.
+    matched_courses: list[str] = Field(default_factory=list)
 
 
 class PlanOut(PlanSummary):
