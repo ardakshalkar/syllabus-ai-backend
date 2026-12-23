@@ -404,25 +404,37 @@ async def _finish(session: AsyncSession, cs: CheckSession) -> None:
     counts = await progress(session, cs.id)
     title = f"Session '{cs.name}' completed: {counts['done']} checked, {counts['failed']} failed"
     recipients: list[uuid.UUID] = []
+    schools: list[uuid.UUID] = []
     if cs.notify_provost:
         recipients += await users_with_role(session, Role.provost)
+    school_ids = await session.scalars(
+        sa.select(Program.school_id)
+        .join(Course, Course.program_id == Program.id)
+        .join(Syllabus, Syllabus.course_id == Course.id)
+        .join(SessionItem, SessionItem.syllabus_id == Syllabus.id)
+        .where(SessionItem.session_id == cs.id)
+        .distinct()
+    )
+    for school_id in school_ids:
+        schools += await users_with_role(session, Role.school_admin, school_id=school_id)
     if cs.notify_school:
-        school_ids = await session.scalars(
-            sa.select(Program.school_id)
-            .join(Course, Course.program_id == Program.id)
-            .join(Syllabus, Syllabus.course_id == Course.id)
-            .join(SessionItem, SessionItem.syllabus_id == Syllabus.id)
-            .where(SessionItem.session_id == cs.id)
-            .distinct()
-        )
-        for school_id in school_ids:
-            recipients += await users_with_role(session, Role.school_admin, school_id=school_id)
+        recipients += schools
+    recipients = recipients or [cs.created_by]
     notify(
         session,
-        recipients or [cs.created_by],
+        recipients,
         kind="session_completed",
         title=title,
         payload={"session_id": str(cs.id)},
+    )
+    # The School always hears that its results are in, in the app; an email only when notify_school asks for it.
+    notify(
+        session,
+        [u for u in schools if u not in recipients],
+        kind="session_completed",
+        title=title,
+        payload={"session_id": str(cs.id)},
+        email=False,
     )
 
 
