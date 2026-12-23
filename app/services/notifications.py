@@ -10,8 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.pg import session_scope
-from app.enums import Role
-from app.models import Course, Notification, Program, RoleAssignment, User
+from app.enums import FolderStatus, Role
+from app.models import (
+    Course,
+    Notification,
+    Program,
+    RoleAssignment,
+    School,
+    Syllabus,
+    UploadFolder,
+    User,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +76,41 @@ async def school_admins_for_course(session: AsyncSession, course_id: uuid.UUID) 
         .where(Course.id == course_id)
     )
     return await users_with_role(session, Role.school_admin, school_id=school_id)
+
+
+async def school_ready(session: AsyncSession, school_id: uuid.UUID, semester: str, *, by: uuid.UUID) -> None:
+    """Tell the Provost Office, in the app only, that every Drive folder of the School is ready for review: the
+    AI check is theirs to start. Nothing while another folder is still being filled, or with no syllabi found.
+    A folder with no link (its name copied from the previous semester) does not hold the School back."""
+    others = await session.scalar(
+        sa.select(sa.func.count(UploadFolder.id)).where(
+            UploadFolder.school_id == school_id,
+            UploadFolder.semester == semester,
+            UploadFolder.drive_folder_id.is_not(None),
+            UploadFolder.status != FolderStatus.ready,
+        )
+    )
+    found = await session.scalar(
+        sa.select(sa.func.count(Syllabus.id))
+        .join(UploadFolder, UploadFolder.id == Syllabus.folder_id)
+        .where(
+            UploadFolder.school_id == school_id,
+            Syllabus.semester == semester,
+            Syllabus.drive_missing_at.is_(None),
+            Syllabus.excluded_at.is_(None),
+        )
+    )
+    if others or not found:
+        return
+    school = await session.scalar(sa.select(School.name).where(School.id == school_id))
+    notify(
+        session,
+        [u for u in await users_with_role(session, Role.provost) if u != by],
+        kind="school_ready",
+        title=f"{school} is ready for review: {found} syllabi",
+        payload={"school_id": str(school_id), "semester": semester},
+        email=False,
+    )
 
 
 def _send_smtp(to: str, subject: str, body: str) -> None:

@@ -392,7 +392,7 @@ class CollectionSchoolOut(Schema):
     cannot_check: int = Field(default=0, description="syllabi the AI could not read")
     remaining: int = Field(
         default=0,
-        description="syllabi a check of only the unchecked would take: not checked, not in progress",
+        description="syllabi a check of only the unchecked would take: not checked, not in progress, not unreadable",
     )
     responsible: list[ResponsibleOut] = Field(
         default_factory=list, description="the School's administrators, who answer for its collection"

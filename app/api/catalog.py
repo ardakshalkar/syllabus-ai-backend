@@ -13,6 +13,7 @@ from app.deps import CurrentUser, DbSession
 from app.enums import (
     AiStatus,
     ApprovalStage,
+    FolderStatus,
     IntakeMode,
     Role,
     RunStatus,
@@ -64,7 +65,7 @@ from app.schemas.catalog import (
     SchoolIn,
     SchoolOut,
 )
-from app.services import catalog_edit, course_list, drive_admin, drive_catalog
+from app.services import catalog_edit, course_list, drive_admin, drive_catalog, notifications
 from app.services.sessions import ensure_can_manage, settle_open_sessions
 from app.storage import drive, drive_config
 from app.storage.drive import GONE_HINT, explain_folder_error, folder_exists, share_hint
@@ -638,6 +639,12 @@ async def update_folder(folder_id: uuid.UUID, body: FolderPatch, principal: Curr
     if "drive_folder_id" in body.model_fields_set:
         folder.drive_folder_id = await _checked_drive_folder(body.drive_folder_id)
     said = "status" in body.model_fields_set
+    # Folders of a School are often marked ready together, in requests that run side by side: one waits for the
+    # other here, so the last of them sees every folder ready and the Provost Office is told once.
+    if body.status == FolderStatus.ready:
+        await session.get(School, folder.school_id, with_for_update=True)
+        await session.refresh(folder, ["status"])
+    became_ready = body.status == FolderStatus.ready and folder.status != FolderStatus.ready
     for key, value in body.model_dump(exclude_none=True, exclude={"drive_folder_id"}).items():
         setattr(folder, key, value.strip() if isinstance(value, str) else value)
     # Record who last spoke for the School, so the Provost Office can see whose claim it is reading.
@@ -645,6 +652,9 @@ async def update_folder(folder_id: uuid.UUID, body: FolderPatch, principal: Curr
         folder.declared_at = datetime.now(UTC)
         folder.declared_by_id = principal.id
     try:
+        await session.flush()
+        if became_ready:
+            await notifications.school_ready(session, folder.school_id, folder.semester, by=principal.id)
         await session.commit()
     except sa.exc.IntegrityError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_FOLDER_NAME) from exc
@@ -850,7 +860,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     # "Remaining" is counted exactly as a session with only_unchecked selects (app/services/sessions.py),
     # so the number offered beside "Check remaining" is the number that check will take.
     waiting = sa.and_(
-        Syllabus.ai_status.not_in([AiStatus.checked, AiStatus.needs_revision, AiStatus.processing]),
+        Syllabus.ai_status == AiStatus.not_checked,
         Syllabus.drive_missing_at.is_(None),
         Syllabus.excluded_at.is_(None),
     )
@@ -861,7 +871,11 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 sa.select(
                     Program.school_id,
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.issues > 0),
-                    sa.func.count(Syllabus.id).filter(Syllabus.ai_status == AiStatus.cannot_check),
+                    sa.func.count(Syllabus.id).filter(
+                        Syllabus.ai_status == AiStatus.cannot_check,
+                        Syllabus.drive_missing_at.is_(None),
+                        Syllabus.excluded_at.is_(None),
+                    ),
                     sa.func.count(Syllabus.id).filter(waiting),
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.critical_issues > 0),
                 )
