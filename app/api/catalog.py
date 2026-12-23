@@ -860,7 +860,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     # "Remaining" is counted exactly as a session with only_unchecked selects (app/services/sessions.py),
     # so the number offered beside "Check remaining" is the number that check will take.
     waiting = sa.and_(
-        Syllabus.ai_status.not_in([AiStatus.checked, AiStatus.needs_revision, AiStatus.processing]),
+        Syllabus.ai_status == AiStatus.not_checked,
         Syllabus.drive_missing_at.is_(None),
         Syllabus.excluded_at.is_(None),
     )
@@ -871,7 +871,11 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 sa.select(
                     Program.school_id,
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.issues > 0),
-                    sa.func.count(Syllabus.id).filter(Syllabus.ai_status == AiStatus.cannot_check),
+                    sa.func.count(Syllabus.id).filter(
+                        Syllabus.ai_status == AiStatus.cannot_check,
+                        Syllabus.drive_missing_at.is_(None),
+                        Syllabus.excluded_at.is_(None),
+                    ),
                     sa.func.count(Syllabus.id).filter(waiting),
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.critical_issues > 0),
                 )

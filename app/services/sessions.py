@@ -182,10 +182,10 @@ async def _resolve_versions(session: AsyncSession, cs: CheckSession) -> list[tup
         Syllabus.excluded_at.is_(None),  # an administrator left it out
     )
     if cs.only_unchecked:
-        # Checked, needing revision, or being checked right now: none of those is waiting for the AI.
-        query = query.where(
-            Syllabus.ai_status.not_in([AiStatus.checked, AiStatus.needs_revision, AiStatus.processing])
-        )
+        # Checked, needing revision, or being checked right now: none of those is waiting for the AI. Nor is a file
+        # that cannot be read: its School has to replace it, and the new version then starts as not checked. A
+        # check of everything still tries it (e.g. a scan, once reading scans is turned on).
+        query = query.where(Syllabus.ai_status == AiStatus.not_checked)
     elif cs.only_checked:
         query = query.where(Syllabus.ai_status.in_([AiStatus.checked, AiStatus.needs_revision]))
     if cs.scope_type == SessionScope.school:
