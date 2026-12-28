@@ -310,3 +310,22 @@ def test_co_authors_two_letter_initials_and_titles_that_look_like_names():
     title_first = parse_reference("Cybersecurity Audit Essentials Tools, Techniques. Salihu A. Apress, 2024.")
     assert title_first.name_words == [] and title_first.title_words[0] == "Cybersecurity"
     assert split_references(["ISO/IEC 27001:2022. Information security, cybersecurity and privacy."]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_library_that_is_down_is_given_up_on_after_two_titles(monkeypatch):
+    asked: list[str] = []
+
+    async def down(self, terms, database=0):
+        asked.append(terms)
+        raise megapro.LibraryUnavailable("ConnectTimeout")
+
+    monkeypatch.setattr(megapro.OpacClient, "search", down)
+    books = "\n".join(
+        f"{i}. {name} Принципы экономики. – СПб.: Питер, 2020."
+        for i, name in enumerate(["Мэнкью Н.Г.", "Иванов И.И.", "Петров П.П.", "Сидоров С.С."], 1)
+    )
+    report = await lookup.check_literature(_content(books), _config())
+    assert report is not None and [r.status for r in report.references] == ["error"] * 4
+    assert len(asked) == 2
+    assert lookup.unfinished(lookup.criterion_result(SPEC, report, _config()))

@@ -129,7 +129,8 @@ class OpacClient:
         self._base = config.base_url.rstrip("/")
         self._database: int | None = None
         self._http = httpx.AsyncClient(
-            timeout=config.limits.timeout_s,
+            # A server that is down is noticed when connecting; a slow search still gets the full time.
+            timeout=httpx.Timeout(config.limits.timeout_s, connect=min(5.0, config.limits.timeout_s)),
             follow_redirects=True,
             verify=_ssl_context(config) if transport is None else True,
             transport=transport,

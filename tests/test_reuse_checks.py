@@ -212,3 +212,92 @@ async def test_a_session_takes_unchanged_results_unless_forced(ref, client_for, 
     async with pg.session_scope() as session:
         runs = (await session.scalars(sa.select(AssessmentRun).order_by(AssessmentRun.created_at))).all()
     assert [r.reused_from_id is not None for r in runs] == [False, True, False]
+
+
+def _library_answers(monkeypatch, *statuses: str) -> list[int]:
+    """The library's answer for one core title per status. Returns the lookups made."""
+    lookups: list[int] = []
+
+    async def answer(content):
+        lookups.append(1)
+        # Lines of the syllabus itself: evidence that is not in it is refused, as for any criterion.
+        titles = [line for line in content.raw_text.splitlines() if len(line) > 30]
+        return checks.library.LibraryReport(
+            provider="megapro_opac",
+            references=[
+                checks.library.ReferenceResult(
+                    text=titles[i], kind="core", status=s, copies=3 if s == "held" else None
+                )
+                for i, s in enumerate(statuses)
+            ],
+        )
+
+    monkeypatch.setattr(checks, "literature_in_library", answer)
+    return lookups
+
+
+async def _library_status(run_id: str) -> str:
+    doc = await AssessmentResultDoc.find_one(AssessmentResultDoc.run_id == uuid.UUID(run_id))
+    assert doc is not None
+    [found] = [r for r in doc.results if r.required_context == checks.library.CONTEXT]
+    return found.status
+
+
+async def test_a_failed_library_lookup_is_retried_without_asking_the_ai(ref, client_for, monkeypatch):
+    from app.models import Criterion, CriterionOutcome
+
+    _library_answers(monkeypatch, "error")
+    syllabus, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    first = (await lead.get(f"/versions/{version['id']}/runs")).json()[0]
+    issues = (await lead.get(f"/syllabi/{syllabus['id']}")).json()["issues"]
+    assert await _library_status(first["id"]) == "Cannot verify"
+
+    async def no_ai(*args, **kwargs):
+        raise AssertionError("the AI was asked")
+
+    monkeypatch.setattr(checks.pipeline, "evaluate_principle", no_ai)
+    monkeypatch.setattr(checks.pipeline, "explain_principle", no_ai)
+
+    still_down = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert still_down["reused_from_id"] == first["id"]
+    assert await _results(still_down["id"]) == await _results(first["id"])
+
+    _library_answers(monkeypatch, "not_found")
+    back = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert back["status"] == RunStatus.completed and back["reused_from_id"] == still_down["id"]
+    assert await _library_status(back["id"]) == "Not compliant"
+    assert await _library_status(first["id"]) == "Cannot verify"  # the earlier check is left as it was
+    others = [r for r in await _results(first["id"]) if r not in await _results(back["id"])]
+    assert len(others) == 1  # only the library criterion changed
+    assert (await lead.get(f"/syllabi/{syllabus['id']}")).json()["issues"] == issues + 1
+    async with pg.session_scope() as session:
+        stored = await session.scalar(
+            sa.select(CriterionOutcome.status)
+            .join(Criterion, Criterion.id == CriterionOutcome.criterion_id)
+            .where(
+                CriterionOutcome.run_id == uuid.UUID(back["id"]),
+                Criterion.required_context == checks.library.CONTEXT,
+            )
+        )
+    assert stored == "Not compliant"
+
+    lookups = _library_answers(monkeypatch, "held")
+    again = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert (
+        lookups == [] and await _library_status(again["id"]) == "Not compliant"
+    )  # answered: not asked again
+
+
+async def test_a_partly_finished_lookup_is_replaced_only_by_a_finished_one(ref, client_for, monkeypatch):
+    _library_answers(monkeypatch, "held", "error")
+    _, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+
+    _library_answers(monkeypatch, "not_found", "error")
+    worse = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert await _library_status(worse["id"]) == "Compliant"
+
+    _library_answers(monkeypatch, "held", "not_found")
+    done = (await lead.post(f"/versions/{version['id']}/runs")).json()
+    assert await _library_status(done["id"]) == "Partially compliant"
