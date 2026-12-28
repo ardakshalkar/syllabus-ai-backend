@@ -147,6 +147,9 @@ class Reference:
     # What is sent to the catalogue: the title words, a compound by its first part only ("Data-Intensive" ->
     # "Data"), since the catalogue keeps a compound as one word and a stem of its second half finds nothing.
     search_words: list[str] = field(default_factory=list)
+    # Surnames written after the title ("Математика для экономистов. Қазешев А.Қ."), authors or editors. Like
+    # name_words, a record must contain one of them.
+    trailing_names: list[str] = field(default_factory=list)
 
     @property
     def searchable(self) -> bool:
@@ -208,11 +211,31 @@ _FIRST_AUTHOR = re.compile(
     rf"\s*([^\W\d_][^\W\d_'’-]+)\s*,?\s+{_INITIALS}"
     rf"(?:\s*(?:,|и|and|&|және)?\s*[^\W\d_][^\W\d_'’-]+\s*,?\s+{_INITIALS})*[,.]?"
 )
+# The same after the title, where only a separator or a word such as "редакцией" can come before the surname, so
+# a capitalised word of the title is not taken for one. "Питер С. 45" is a publisher and a page.
+_TRAILING_AUTHOR = re.compile(
+    r"(?:[./,;–—]\s*|\b(?:редакцией|ред\.|редактор|профессора?|проф\.|by|and|и|және)\s+)"
+    rf"([^\W\d_][^\W\d_'’-]{{2,}})\s*,?\s+{_INITIALS}(?!\s*[\d:])"
+)
 _STANDARD = re.compile(r"^\s*(?:ISO|IEC|ГОСТ|СТ\s+РК|IEEE\s+Std|NIST\s+SP)\b")
 
 
 def _is_initial(word: str) -> bool:
     return len(word) <= 2 or (len(word) <= 3 and word.endswith("."))
+
+
+def _trailing_names(body: str) -> list[str]:
+    names: list[str] = []
+    for m in _TRAILING_AUTHOR.finditer(body):
+        # "Hull, John C." and "Andreas C. Müller" put a first name before the initial: the surname is beside it,
+        # and any of them may be the one the record has.
+        before = re.search(r"([^\W\d_][^\W\d_'’-]{2,}),\s*$", body[: m.start(1)])
+        after = re.match(r"\s*([^\W\d_][^\W\d_'’-]{2,})", body[m.end() :])
+        one_initial = len(_WORD.findall(body[m.end(1) : m.end()])) == 1
+        names += [before.group(1)] if before else []
+        names.append(m.group(1))
+        names += [after.group(1)] if after and one_initial else []
+    return list(dict.fromkeys(n for n in names if n[0].isupper() and n.lower() not in STOPWORDS))[:4]
 
 
 def parse_reference(text: str, kind: Kind = "core") -> Reference:
@@ -259,6 +282,7 @@ def parse_reference(text: str, kind: Kind = "core") -> Reference:
         isbn=isbn,
         name_words=name_words,
         search_words=search_words[:4] or title_words[:4],
+        trailing_names=[] if surname or name_words else _trailing_names(body),
     )
 
 
@@ -332,6 +356,37 @@ def split_references(resources: list[str]) -> list[Reference]:
             continue
         out.append(ref)
     return out
+
+
+_KAZAKH = str.maketrans("әғқңөұүһі", "агкноуухи")
+
+
+def fold(word: str) -> str:
+    """Lower case, Kazakh letters as Russian ones: one author is both "Қазешев" and "Казешев"."""
+    return word.lower().translate(_KAZAKH)
+
+
+_YEAR = re.compile(r"(?<![\d-])(?:19|20)\d{2}(?![\d-])(?!\s*(?:с|p|pp|б|бет)\b)")
+_EDITION = re.compile(
+    r"\b(\d{1,2})\s*(?:-?\s*(?:е|ое|ші|шы|th|st|nd|rd))?\s*[-.]?\s*(?:изд|бас(?:ылым)?\b|ed\b|edn\b|edition)",
+    re.I,
+)
+_ORDINALS = (
+    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth "
+    "fifteenth sixteenth seventeenth eighteenth nineteenth twentieth"
+).split()
+_EDITION_WORD = re.compile(rf"\b({'|'.join(_ORDINALS)})\s+ed(?:ition|\b)", re.I)
+
+
+def edition_of(text: str) -> tuple[int | None, set[int]]:
+    """The edition number and the years a reference or a catalogue record names."""
+    text = _ISBN.sub(" ", _URL.sub(" ", text))
+    number = _EDITION.search(text)
+    word = _EDITION_WORD.search(text)
+    edition = int(number.group(1)) if number else None
+    if edition is None and word:
+        edition = _ORDINALS.index(word.group(1).lower()) + 1
+    return edition, {int(y) for y in _YEAR.findall(text)}
 
 
 def stems(words: list[str], length: int) -> list[str]:

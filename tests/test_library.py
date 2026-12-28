@@ -7,7 +7,7 @@ from app.ai.types import CriterionSpec, ExtractedContent
 from app.enums import EvaluationType, ResultStatus
 from app.library import lookup, megapro
 from app.library.config import LibraryConfig, parse
-from app.library.references import parse_reference, split_references
+from app.library.references import edition_of, parse_reference, split_references
 
 # One record as the OPAC renders it (trimmed from a real results page).
 _RECORD = """
@@ -329,3 +329,84 @@ async def test_a_library_that_is_down_is_given_up_on_after_two_titles(monkeypatc
     assert report is not None and [r.status for r in report.references] == ["error"] * 4
     assert len(asked) == 2
     assert lookup.unfinished(lookup.criterion_result(SPEC, report, _config()))
+
+
+def test_an_author_after_the_title_is_read():
+    ref = parse_reference(
+        "Математика для экономистов. Қазешев А.Қ., Нұрпейісов С.А. Учебник./ Под редакцией д.э.н., "
+        "профессор Рахметова Р.У. Алматы: Экономика –2011."
+    )
+    assert ref.trailing_names == ["Қазешев", "Нұрпейісов", "Рахметова"]
+    # A first name before the initial is not the only name a record may have.
+    hull = parse_reference(
+        "Hull, John C. Options, Futures, and Other Derivatives. 10th Edition, Pearson, 2017."
+    )
+    assert "Hull" in hull.trailing_names
+    muller = parse_reference("Introduction to Machine Learning with Python by Andreas C. Müller, 2016")
+    assert "Müller" in muller.trailing_names
+    # A leading author is enough; a publisher or a city is not an author.
+    assert (
+        parse_reference("Мэнкью Н.Г. Принципы экономики / Иванов И.И. – М.: Питер, 2013.").trailing_names
+        == []
+    )
+    assert parse_reference("Принципы экономики. – М.: Наука, 2013. – С. 45").trailing_names == []
+    assert parse_reference("Принципы экономики. Питер С. 45").trailing_names == []
+
+
+@pytest.mark.asyncio
+async def test_a_similar_title_by_another_author_is_not_a_match(monkeypatch):
+    other = _record(
+        "5172", "Шевалдина О.Я. Математика в экономике : учебное пособие. - 2016.", "Шевалдина О.Я."
+    )
+    right = _record(
+        "30371",
+        "Казешев А.К. (Казахский экономический университет имени Т. Рыскулова). Математика для экономистов : "
+        "учебник / А. К. Казешев. - Алматы : Экономика, 2011. - 528 с.",
+        "Казешев А.К., Нурпеисов С.А.",
+    )
+    line = "Математика для экономистов. Қазешев А.Қ., Нұрпейісов С.А. Алматы: Экономика –2011."
+    _fake_opac(monkeypatch, lambda terms, db: _page(other))
+    report = await lookup.check_literature(_content(line), _config())
+    assert report is not None and report.references[0].status == "not_found"
+
+    searched = _fake_opac(monkeypatch, lambda terms, db: _page(other, right))
+    report = await lookup.check_literature(_content(line), _config())
+    assert report is not None and report.references[0].record_id == "30371"
+    assert report.references[0].other_edition == ""
+    assert searched[0] == "казеше матема эконом"
+
+
+@pytest.mark.asyncio
+async def test_another_edition_is_held_but_said_so(monkeypatch):
+    old = _record(
+        "21847",
+        "Chiang A.C. Fundamental methods of mathematical economics / A. C. Chiang. - 3rd ed. - New York : "
+        "McGraw-Hill, 1984. - 788 p. - ISBN 0-07-010813-7",
+        "Chiang A.C.",
+    )
+    _fake_opac(monkeypatch, lambda terms, db: _page(old))
+    line = (
+        "Chiang, A. C. Fundamental Methods of Mathematical Economics. 4th ed. — McGraw-Hill, 2005. — 688 p."
+    )
+    report = await lookup.check_literature(_content(line), _config())
+    assert report is not None
+    result = lookup.criterion_result(SPEC, report, _config())
+    assert result.status == ResultStatus.compliant
+    assert "the library's edition differs: edition 3, 1984" in result.explanation
+
+
+def test_editions_are_read():
+    assert edition_of("5-е изд. – СПб.: Питер, 2013. – 672 с.") == (5, {2013})
+    assert edition_of("Fifteenth edition in SI units. - UK : Pearson, 2024. - 1224 p.") == (15, {2024})
+    assert edition_of("8-бас. - Алматы, 2016. - 442 б. - ISBN 978-601-7427-63-4") == (8, {2016})
+
+
+@pytest.mark.parametrize(
+    ("text", "hinted"),
+    [("Jacques, I. Mathematics for Economics. 2006.", True), ("Иванов И.И. Экономика. 2006.", False)],
+)
+def test_a_missing_foreign_book_gets_the_translation_hint(text: str, hinted: bool):
+    report = lookup.LibraryReport(
+        provider="x", references=[lookup.ReferenceResult(text=text, kind="core", status="not_found")]
+    )
+    assert ("translation" in lookup.criterion_result(SPEC, report, _config()).recommendation) is hinted
