@@ -19,6 +19,13 @@ log = logging.getLogger(__name__)
 # The rubric's required_context for the criterion this module answers.
 CONTEXT = "Narxoz library catalogue"
 
+# A library that does not answer is given up on after this many titles in a row, so an outage costs a check
+# seconds, not a timeout for every title.
+_GIVE_UP_AFTER = 2
+
+# In the explanation when some titles were left out; `unfinished` recognises a stored result by it.
+_NOT_CHECKED = "more could not be checked."
+
 Found = Literal["held", "no_copies", "not_found", "error", "not_checked"]
 
 
@@ -175,6 +182,7 @@ async def check_literature(
         return None
     refs = split_references(literature_lines(content))
     results: list[ReferenceResult] = []
+    failures = 0  # in a row
     async with megapro.client(config) as opac:
         for i, ref in enumerate(refs):
             if i >= config.lookup.max_references:
@@ -184,15 +192,27 @@ async def check_literature(
             if (hit := await _cached(key)) is not None:
                 results.append(hit)
                 continue
+            if failures >= _GIVE_UP_AFTER:
+                why = next(r.error for r in reversed(results) if r.error)
+                results.append(ReferenceResult(text=ref.text, kind=ref.kind, status="error", error=why))
+                continue
             try:
                 found = await _find(ref, opac, config)
             except megapro.LibraryUnavailable as exc:
+                failures += 1
                 log.warning("library lookup failed for %r: %s", ref.text[:80], exc)
                 results.append(ReferenceResult(text=ref.text, kind=ref.kind, status="error", error=str(exc)))
                 continue
+            failures = 0
             await _store(key, found, config)
             results.append(found)
     return LibraryReport(provider=config.provider, references=results)
+
+
+def unfinished(result: CriterionResultData) -> bool:
+    """A stored result of the library criterion that another lookup could improve: the library was not
+    searched, or not for every title."""
+    return result.status == ResultStatus.cannot_verify or _NOT_CHECKED in result.explanation
 
 
 def _short(text: str, limit: int = 110) -> str:
@@ -264,7 +284,7 @@ def criterion_result(
         + "\n".join(lines)
     )
     if unchecked:
-        explanation += f"\n{len(unchecked)} more could not be checked."
+        explanation += f"\n{len(unchecked)} {_NOT_CHECKED}"
     recommendation = (
         "No change needed."
         if not missing

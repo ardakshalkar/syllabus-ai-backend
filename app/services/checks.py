@@ -23,6 +23,7 @@ from app.enums import (
     AiStatus,
     ApprovalStage,
     CheckKind,
+    ResultStatus,
     RunStatus,
     SessionItemStatus,
     SessionStatus,
@@ -523,6 +524,11 @@ async def _reuse(
     output = await _take_result(run_id, version, source)
     if output is None:
         return False
+    if CheckKind.library in checks:
+        try:
+            await _retry_library(run_id, version, checks, rubric, output)
+        except Exception:  # the earlier result stands
+            log.exception("check run %s: could not look the literature up again", run_id)
     await _complete(
         run_id,
         output,
@@ -532,6 +538,44 @@ async def _reuse(
     )
     log.info("check run %s took the result of run %s: the file had not changed", run_id, source.id)
     return True
+
+
+async def _retry_library(
+    run_id: uuid.UUID,
+    version: SyllabusVersion,
+    checks: frozenset[CheckKind],
+    rubric: LoadedRubric,
+    output: EvaluationOutput,
+) -> None:
+    """When the earlier check could not search the library (it was down), looks the literature up again and
+    puts the answer in the taken result. Only this criterion: a rule decides it, so no model judges it. Uses
+    the text already read, never reading the file again (that can cost OCR)."""
+    spec = next((s for s in rubric.specs if s.required_context == library.CONTEXT), None)
+    old = next((r for r in output.results if spec and r.criterion_id == spec.code), None)
+    if spec is None or old is None or not library.unfinished(old):
+        return
+    read = await ExtractedDocument.find_one(ExtractedDocument.version_id == version.id)
+    report = await literature_in_library(read.content) if read else None
+    if read is None or report is None:
+        return
+    fresh = await pipeline.evaluate(
+        read.content, [spec], get_llm(), decider=None, checks=checks, run_id=run_id, library_report=report
+    )
+    new = fresh.results[0]
+    failed_again = any(r.status == "error" for r in report.considered())
+    if (
+        new.status == ResultStatus.cannot_verify
+        or new.explanation == old.explanation
+        or (failed_again and old.status != ResultStatus.cannot_verify)
+    ):
+        return
+    [new] = await translations.translate([new], run_id)
+    results = [new if r is old else r for r in output.results]
+    await AssessmentResultDoc.find(AssessmentResultDoc.run_id == run_id).update(
+        {"$set": {"results": [r.model_dump(mode="json") for r in results]}}
+    )
+    output.results = results
+    log.info("check run %s: the library answered this time, criterion %s: %s", run_id, spec.code, new.status)
 
 
 async def _next_waiting_single_run(skip: set[uuid.UUID]) -> uuid.UUID | None:
