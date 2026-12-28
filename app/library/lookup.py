@@ -11,7 +11,15 @@ from app.ai.types import CriterionResultData, CriterionSpec, ExtractedContent
 from app.enums import ResultStatus
 from app.library import megapro
 from app.library.config import LibraryConfig, get_library_config
-from app.library.references import STOPWORDS, Reference, literature_lines, split_references, stems
+from app.library.references import (
+    STOPWORDS,
+    Reference,
+    edition_of,
+    fold,
+    literature_lines,
+    split_references,
+    stems,
+)
 from app.storage import cache
 
 log = logging.getLogger(__name__)
@@ -39,6 +47,7 @@ class ReferenceResult(BaseModel):
     copies: int | None = None
     electronic: bool = False
     database: int | None = None
+    other_edition: str = ""  # which edition the library has, when it is not the one the syllabus names
     error: str = ""
 
 
@@ -56,29 +65,32 @@ _TOKEN = re.compile(r"[^\W_]+")
 
 
 def _tokens(text: str) -> list[str]:
-    return [t.lower() for t in _TOKEN.findall(text)]
+    return [fold(t) for t in _TOKEN.findall(text)]
 
 
+# A heading may carry the author's affiliation: "Казешев А.К. (Казахский экономический университет). Математика".
+_AFFILIATION = re.compile(r"(?<=\.)\s*\([^)]*\)\.")
 # The record's title ends where its description goes on: "[Текст]", ": учебник", "/ authors", "= parallel title",
 # or an English subtitle ("Applications: The Big Ideas…").
 _RECORD_TITLE_END = re.compile(r"\s\[|\s?:\s|\s/\s|\s=\s|\.\s-\s")
 
 
 def _record_title_words(record: megapro.CatalogueRecord) -> list[str]:
-    title = _RECORD_TITLE_END.split(record.description, maxsplit=1)[0]
+    description = _AFFILIATION.sub(" ", record.description, count=1)
+    title = _RECORD_TITLE_END.split(description, maxsplit=1)[0]
     return [t for t in _tokens(title) if len(t) >= 3 and t not in STOPWORDS]
 
 
 def _score(ref: Reference, record: megapro.CatalogueRecord, stem_length: int) -> tuple[float, float]:
     """How much of the reference's title the record has, and how much of the record's title the reference
     has. Both must be high: "Маркетинг менеджмент" is in "Маркетинг от А до Я … каждый менеджер" one way only."""
-    wanted = stems(ref.title_words[:4], stem_length)
+    wanted = stems([fold(w) for w in ref.title_words[:4]], stem_length)
     if not wanted:
         return 0.0, 0.0
     tokens = _tokens(record.description)
     forward = sum(any(t.startswith(w) for t in tokens) for w in wanted) / len(wanted)
-    names = ([ref.surname] if ref.surname else []) + ref.name_words
-    ours = stems(ref.title_words + names, stem_length)
+    names = ([ref.surname] if ref.surname else []) + ref.name_words + ref.trailing_names
+    ours = stems([fold(w) for w in ref.title_words + names], stem_length)
     theirs = _record_title_words(record)
     backward = sum(any(t.startswith(w) for w in ours) for t in theirs) / len(theirs) if theirs else 0.0
     return forward, backward
@@ -94,9 +106,9 @@ def _match_score(
     forward, backward = _score(ref, record, config.lookup.stem_length)
     if forward < config.lookup.title_match or backward < config.lookup.record_match:
         return 0.0
-    names = [ref.surname] if ref.surname else ref.name_words
+    names = [ref.surname] if ref.surname else ref.name_words or ref.trailing_names
     tokens = _tokens(record.text)
-    if names and not any(t.startswith(n.lower()[:5]) for n in names for t in tokens):
+    if names and not any(t.startswith(fold(n)[:5]) for n in names for t in tokens):
         return 0.0
     return forward + backward
 
@@ -110,12 +122,32 @@ def _queries(ref: Reference, stem_length: int) -> list[tuple[str, bool]]:
     surname = [ref.surname.lower()[:stem_length]] if ref.surname else []
     # Which of "William Vaughan" is the surname is unknown, so each is tried with the start of the title.
     names = [[n.lower()[:stem_length], *title[:2]] for n in reversed(ref.name_words)]
+    for name in ref.trailing_names[:2]:
+        # The catalogue tells "Қ" from "К" and has the author both ways; the title's language goes first.
+        spellings = list(dict.fromkeys([name.lower(), fold(name)]))
+        if all(fold(w) == w.lower() for w in ref.title_words):
+            spellings.reverse()
+        names += [[s[:stem_length], *title[:2]] for s in spellings]
     # A name narrows the search, so it goes first: the title alone can find dozens and only one page is read.
-    for terms in (surname + title, *names, title, surname + title[:2]):
+    for terms in (*([surname + title] if surname else []), *names, title, surname + title[:2]):
         q = " ".join(terms)
         if len(terms) >= 2 and q not in [x for x, _ in out]:
             out.append((q, False))
     return out
+
+
+def _other_edition(ref: Reference, record: megapro.CatalogueRecord) -> str:
+    """The record's edition when it is not the one the reference names, "" when it is or cannot be told."""
+    our_number, our_years = edition_of(ref.text)
+    number, years = edition_of(record.description)
+    if our_number and number:
+        differs = our_number != number
+    else:
+        differs = bool(our_years and years) and not our_years & years
+    if not differs:
+        return ""
+    parts = [f"edition {number}"] if number else []
+    return ", ".join(parts + [str(y) for y in sorted(years)[-1:]])
 
 
 def _is_held(record: megapro.CatalogueRecord, config: LibraryConfig) -> bool:
@@ -134,7 +166,7 @@ async def _find(
             _, records = await opac.search(terms, database)
             scored = sorted(
                 ((s, r) for r in records if (s := _match_score(ref, r, config, by_isbn)) > 0),
-                key=lambda sr: -sr[0],
+                key=lambda sr: (-sr[0], bool(_other_edition(ref, sr[1]))),
             )
             matching = [r for _, r in scored]
             held = [r for r in matching if _is_held(r, config)]
@@ -148,13 +180,14 @@ async def _find(
     if best is not None:
         result.status = "held" if _is_held(best, config) else "no_copies"
         result.record, result.record_id = best.description, best.id
+        result.other_edition = _other_edition(ref, best)
         result.copies, result.electronic, result.database = best.copies, best.electronic, best.database
     return result
 
 
 def _cache_key(ref: Reference, config: LibraryConfig) -> str:
     raw = "|".join([config.provider, ",".join(map(str, config.megapro_opac.databases)), ref.text.lower()])
-    return "library:v1:" + hashlib.sha1(raw.encode()).hexdigest()
+    return "library:v2:" + hashlib.sha1(raw.encode()).hexdigest()
 
 
 async def _cached(key: str) -> ReferenceResult | None:
@@ -215,6 +248,10 @@ def unfinished(result: CriterionResultData) -> bool:
     return result.status == ResultStatus.cannot_verify or _NOT_CHECKED in result.explanation
 
 
+# A reference with no Cyrillic letter: a foreign book, which the library may hold in translation.
+_LATIN_TITLE = re.compile(r"[^\u0400-\u04FF]+$")
+
+
 def _short(text: str, limit: int = 110) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -270,6 +307,8 @@ def criterion_result(
 
     def held_line(r: ReferenceResult) -> str:
         where = f"{r.copies} cop{'y' if r.copies == 1 else 'ies'}" if r.copies else "electronic version"
+        if r.other_edition:
+            where += f"; the library's edition differs: {r.other_edition}"
         return f"- Held ({where}): {_short(r.text)}"
 
     lines = [held_line(r) for r in held]
@@ -292,5 +331,10 @@ def criterion_result(
         + "; ".join(_short(r.text, 80) for r in missing[:5])
         + ("; …" if len(missing) > 5 else "")
     )
+    if any(_LATIN_TITLE.match(r.text) for r in missing):
+        recommendation += (
+            ". The search does not recognise translations: if the library holds a Russian or Kazakh translation "
+            "of a title, name that translation in the syllabus."
+        )
     evidence = "\n".join(r.text for r in checked[:3])
     return result(status, evidence, explanation, recommendation)
