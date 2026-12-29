@@ -15,7 +15,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.ai import alignment, blocks, pipeline, structure
 from app.ai.extraction import ExtractionError
 from app.ai.llm import get_llm, get_structure_llm
-from app.ai.types import EvaluationOutput, ExtractedContent, language_code
+from app.ai.types import (
+    CriterionResultData,
+    CriterionSpec,
+    EvaluationOutput,
+    ExtractedContent,
+    language_code,
+)
 from app.config import get_settings
 from app.db.pg import session_scope
 from app.documents import AssessmentResultDoc, ExtractedDocument
@@ -548,34 +554,57 @@ async def _retry_library(
     output: EvaluationOutput,
 ) -> None:
     """When the earlier check could not search the library (it was down), looks the literature up again and
-    puts the answer in the taken result. Only this criterion: a rule decides it, so no model judges it. Uses
-    the text already read, never reading the file again (that can cost OCR)."""
-    spec = next((s for s in rubric.specs if s.required_context == library.CONTEXT), None)
-    old = next((r for r in output.results if spec and r.criterion_id == spec.code), None)
+    puts the answer in the taken result."""
+    spec, old = library_finding(rubric, output.results)
     if spec is None or old is None or not library.unfinished(old):
         return
-    read = await ExtractedDocument.find_one(ExtractedDocument.version_id == version.id)
-    report = await literature_in_library(read.content) if read else None
-    if read is None or report is None:
+    new, _ = await look_up_again(run_id, version.id, checks, spec, old)
+    if new is None:
         return
-    fresh = await pipeline.evaluate(
-        read.content, [spec], get_llm(), decider=None, checks=checks, run_id=run_id, library_report=report
-    )
-    new = fresh.results[0]
-    failed_again = any(r.status == "error" for r in report.considered())
-    if (
-        new.status == ResultStatus.cannot_verify
-        or new.explanation == old.explanation
-        or (failed_again and old.status != ResultStatus.cannot_verify)
-    ):
-        return
-    [new] = await translations.translate([new], run_id)
     results = [new if r is old else r for r in output.results]
     await AssessmentResultDoc.find(AssessmentResultDoc.run_id == run_id).update(
         {"$set": {"results": [r.model_dump(mode="json") for r in results]}}
     )
     output.results = results
     log.info("check run %s: the library answered this time, criterion %s: %s", run_id, spec.code, new.status)
+
+
+def library_finding(
+    rubric: LoadedRubric, results: list[CriterionResultData]
+) -> tuple[CriterionSpec | None, CriterionResultData | None]:
+    """The rubric's library criterion and its result, None for what is not there."""
+    spec = next((s for s in rubric.specs if s.required_context == library.CONTEXT), None)
+    return spec, next((r for r in results if spec and r.criterion_id == spec.code), None)
+
+
+async def look_up_again(
+    run_id: uuid.UUID,
+    version_id: uuid.UUID,
+    checks: frozenset[CheckKind],
+    spec: CriterionSpec,
+    old: CriterionResultData,
+) -> tuple[CriterionResultData | None, bool]:
+    """The library criterion's result from a new lookup, None when it says nothing new or less than the old
+    one; and whether the library answered. Only this criterion: a rule decides and words it, so no model is
+    asked. Uses the text already read, never reading the file again (that can cost OCR)."""
+    read = await ExtractedDocument.find_one(ExtractedDocument.version_id == version_id)
+    if read is None:
+        return None, True
+    report = await literature_in_library(read.content)
+    if report is None:
+        return None, False
+    fresh = await pipeline.evaluate(
+        read.content, [spec], get_llm(), decider=None, checks=checks, run_id=run_id, library_report=report
+    )
+    new = fresh.results[0]
+    failed = any(r.status == "error" for r in report.considered())
+    if (
+        new.status == ResultStatus.cannot_verify
+        or (new.explanation, new.recommendation) == (old.explanation, old.recommendation)
+        or (failed and old.status != ResultStatus.cannot_verify)
+    ):
+        return None, not failed
+    return new, not failed
 
 
 async def _next_waiting_single_run(skip: set[uuid.UUID]) -> uuid.UUID | None:

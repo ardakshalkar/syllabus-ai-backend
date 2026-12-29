@@ -100,6 +100,16 @@ async def _translate_chunk(
     return out
 
 
+def _has_every_language(r: CriterionResultData) -> bool:
+    """A rule wrote the finding in every language already (app.library.texts), and nothing changed it since."""
+    own = r.translations.get(r.language or "")
+    return (
+        own is not None
+        and (own.explanation, own.recommendation) == (r.explanation, r.recommendation)
+        and set(LANGUAGES) <= set(r.translations)
+    )
+
+
 async def translate_results(
     llm: LLMProvider,
     results: list[CriterionResultData],
@@ -116,7 +126,9 @@ async def translate_results(
     texts = [
         r
         for r in results
-        if r.status != ResultStatus.compliant and (r.explanation.strip() or r.recommendation.strip())
+        if r.status != ResultStatus.compliant
+        and not _has_every_language(r)
+        and (r.explanation.strip() or r.recommendation.strip())
     ]
     chunks = [texts[i : i + CHUNK] for i in range(0, len(texts), CHUNK)]
     answers = await asyncio.gather(
@@ -134,6 +146,9 @@ async def translate_results(
         log.warning("no findings of run %s were translated", run_id)
     out = []
     for r in results:
+        if _has_every_language(r):
+            out.append(r)
+            continue
         own = ResultText(explanation=r.explanation, recommendation=r.recommendation)
         found = translated.get(r.criterion_id, {})
         out.append(r.model_copy(update={"language": source, "translations": {**found, source: own}}))

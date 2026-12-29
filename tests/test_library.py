@@ -9,6 +9,19 @@ from app.library import lookup, megapro
 from app.library.config import LibraryConfig, parse
 from app.library.references import edition_of, parse_reference, split_references
 
+
+@pytest.fixture(autouse=True)
+def _no_cache(monkeypatch):
+    """These tests run without the test containers: a lookup here would open the Redis client on the address in
+    the developer's .env, and the tests after it would use, and empty, that Redis."""
+
+    async def nothing(*args):
+        return None
+
+    monkeypatch.setattr(lookup, "_cached", nothing)
+    monkeypatch.setattr(lookup, "_store", nothing)
+
+
 # One record as the OPAC renders it (trimmed from a real results page).
 _RECORD = """
 <div id="{id}" class="rs-doc"> <div class="rs-ctr"> <b>1. Документ</b> <div class="bc-wrap">
@@ -410,3 +423,32 @@ def test_a_missing_foreign_book_gets_the_translation_hint(text: str, hinted: boo
         provider="x", references=[lookup.ReferenceResult(text=text, kind="core", status="not_found")]
     )
     assert ("translation" in lookup.criterion_result(SPEC, report, _config()).recommendation) is hinted
+
+
+@pytest.mark.asyncio
+async def test_findings_are_written_in_every_language_without_a_model():
+    from app.ai.translate import translate_results
+
+    report = lookup.LibraryReport(
+        provider="megapro_opac",
+        references=[
+            lookup.ReferenceResult(
+                text="Мэнкью Н.Г. Принципы экономики",
+                kind="core",
+                status="held",
+                copies=3,
+                other_edition="edition 3, 1984",
+            ),
+            lookup.ReferenceResult(text="Hull J. Options, Futures", kind="core", status="not_found"),
+        ],
+    )
+    found = lookup.criterion_result(SPEC, report, _config())
+    assert found.explanation == found.translations["en"].explanation
+    assert "1 of 2 core titles" in found.explanation and "3 copies" in found.explanation
+    assert "есть в Научной библиотеке Narxoz: 1 из 2" in found.translations["ru"].explanation
+    assert "3 экз.; в библиотеке другое издание: издание 3, 1984" in found.translations["ru"].explanation
+    assert "3 дана; кітапханада басқа басылым: басылым 3, 1984" in found.translations["kk"].explanation
+    assert "Hull J. Options" in found.translations["kk"].recommendation
+
+    # No provider is needed: nothing is sent to it.
+    assert await translate_results(None, [found], source_language="English") == [found]  # type: ignore[arg-type]
