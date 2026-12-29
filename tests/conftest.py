@@ -66,8 +66,10 @@ def containers(tmp_path_factory):
             LIBRARY_CONFIG=str(tmp_path_factory.mktemp("library") / "none.yaml"),
         )
         from app.config import get_settings
+        from app.library.config import get_library_config
 
         get_settings.cache_clear()
+        get_library_config.cache_clear()  # a test without containers may have read the real one
 
         from alembic import command
         from alembic.config import Config

@@ -8,8 +8,9 @@ import sqlalchemy as sa
 from app.db import pg
 from app.documents import AssessmentResultDoc
 from app.enums import Role, RunStatus
+from app.library.config import LibraryConfig
 from app.models import AssessmentRun, SyllabusVersion
-from app.services import checks, drive_catalog, users
+from app.services import checks, drive_catalog, library_recheck, users
 from seed.samples import sample_syllabus
 from tests.conftest import create_syllabus, upload
 from tests.test_drive_catalog import _drive_syllabi, _link, _school_folder, _touch
@@ -233,6 +234,7 @@ def _library_answers(monkeypatch, *statuses: str) -> list[int]:
         )
 
     monkeypatch.setattr(checks, "literature_in_library", answer)
+    monkeypatch.setattr(library_recheck, "get_library_config", lambda: LibraryConfig(provider="megapro_opac"))
     return lookups
 
 
@@ -301,3 +303,86 @@ async def test_a_partly_finished_lookup_is_replaced_only_by_a_finished_one(ref, 
     _library_answers(monkeypatch, "held", "not_found")
     done = (await lead.post(f"/versions/{version['id']}/runs")).json()
     assert await _library_status(done["id"]) == "Partially compliant"
+
+
+def _no_ai(monkeypatch) -> None:
+    async def asked(*args, **kwargs):
+        raise AssertionError("the AI was asked")
+
+    monkeypatch.setattr(checks.pipeline, "evaluate_principle", asked)
+    monkeypatch.setattr(checks.pipeline, "explain_principle", asked)
+    monkeypatch.setattr(checks.translations, "translate_results", asked)
+
+
+async def test_recheck_library_replaces_only_the_library_finding(ref, client_for, monkeypatch):
+    from app.models import Criterion, CriterionOutcome
+
+    _library_answers(monkeypatch, "held")
+    syllabus, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    [run] = (await lead.get(f"/versions/{version['id']}/runs")).json()
+    before = await _results(run["id"])
+    issues = (await lead.get(f"/syllabi/{syllabus['id']}")).json()["issues"]
+    _no_ai(monkeypatch)
+
+    assert (await library_recheck.recheck()).counts == {"unchanged": 1}
+
+    _library_answers(monkeypatch, "not_found")
+    assert (await library_recheck.recheck(semester="Spring 1999")).counts == {}
+    lines: list[str] = []
+    dry = await library_recheck.recheck(dry_run=True, say=lines.append)
+    assert dry.counts == {"status changed": 1} and "Compliant -> Not compliant" in lines[0]
+    assert await _results(run["id"]) == before
+
+    assert (await library_recheck.recheck()).counts == {"status changed": 1}
+    assert len((await lead.get(f"/versions/{version['id']}/runs")).json()) == 1  # no new check
+    after = await _results(run["id"])
+    assert len([r for r in after if r not in before]) == 1
+    assert await _library_status(run["id"]) == "Not compliant"
+    doc = await AssessmentResultDoc.find_one(AssessmentResultDoc.run_id == uuid.UUID(run["id"]))
+    [found] = [r for r in doc.results if r.required_context == checks.library.CONTEXT]
+    assert "Не найдено" in found.translations["ru"].explanation
+    assert "Табылмады" in found.translations["kk"].explanation
+    assert (await lead.get(f"/syllabi/{syllabus['id']}")).json()["issues"] == issues + 1
+    async with pg.session_scope() as session:
+        stored = await session.scalar(
+            sa.select(CriterionOutcome.status)
+            .join(Criterion, Criterion.id == CriterionOutcome.criterion_id)
+            .where(
+                CriterionOutcome.run_id == uuid.UUID(run["id"]),
+                Criterion.required_context == checks.library.CONTEXT,
+            )
+        )
+        assert (await session.get(SyllabusVersion, uuid.UUID(version["id"]))).issue_count == issues + 1
+    assert stored == "Not compliant"
+    assert (await library_recheck.recheck()).counts == {"unchanged": 1}  # safe to run again
+
+
+async def test_recheck_library_keeps_the_answer_when_the_library_is_down(ref, client_for, monkeypatch):
+    _library_answers(monkeypatch, "held")
+    _, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    [run] = (await lead.get(f"/versions/{version['id']}/runs")).json()
+    _no_ai(monkeypatch)
+    monkeypatch.setattr(library_recheck, "_GIVE_UP_AFTER", 1)
+
+    _library_answers(monkeypatch, "error")
+    report = await library_recheck.recheck()
+    assert report.stopped and report.counts == {"library did not answer": 1}
+    assert await _library_status(run["id"]) == "Compliant"
+
+
+async def test_recheck_library_leaves_a_syllabus_being_checked_again(ref, client_for, monkeypatch):
+    from app.enums import Trigger
+
+    _library_answers(monkeypatch, "held")
+    _, version = await _uploaded(ref, client_for)
+    lead = client_for(ref["users"]["shalkar"])
+    [run] = (await lead.get(f"/versions/{version['id']}/runs")).json()
+    async with pg.session_scope() as session:
+        row = await session.get(SyllabusVersion, uuid.UUID(version["id"]))
+        await checks.create_run(session, row, trigger=Trigger.professor_manual)
+
+    _library_answers(monkeypatch, "not_found")
+    assert (await library_recheck.recheck()).counts == {"checked again meanwhile": 1}
+    assert await _library_status(run["id"]) == "Compliant"

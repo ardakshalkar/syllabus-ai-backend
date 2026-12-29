@@ -3,11 +3,12 @@
 import hashlib
 import logging
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel
 
-from app.ai.types import CriterionResultData, CriterionSpec, ExtractedContent
+from app.ai.types import LANGUAGES, CriterionResultData, CriterionSpec, ExtractedContent, ResultText
 from app.enums import ResultStatus
 from app.library import megapro
 from app.library.config import LibraryConfig, get_library_config
@@ -20,6 +21,7 @@ from app.library.references import (
     split_references,
     stems,
 )
+from app.library.texts import say
 from app.storage import cache
 
 log = logging.getLogger(__name__)
@@ -263,16 +265,24 @@ def criterion_result(
     config = config or get_library_config()
 
     def result(
-        status: ResultStatus, evidence: str, explanation: str, recommendation: str
+        status: ResultStatus, evidence: str, texts: Callable[[str], tuple[str, str]]
     ) -> CriterionResultData:
+        """`texts` gives the explanation and the recommendation in a language."""
+        translations = {
+            lang: ResultText(explanation=explanation, recommendation=recommendation)
+            for lang in LANGUAGES
+            for explanation, recommendation in [texts(lang)]
+        }
         return CriterionResultData(
             criterion_id=spec.code,
             status=status,
             evidence=evidence,
-            explanation=explanation,
-            recommendation=recommendation,
+            explanation=translations["en"].explanation,
+            recommendation=translations["en"].recommendation,
             required_context=spec.required_context,
             confidence=1.0 if status != ResultStatus.cannot_verify else None,
+            language="en",
+            translations=translations,
         )
 
     considered = report.considered()
@@ -280,11 +290,7 @@ def criterion_result(
         # Not "Not compliant": a list the extractor could not find is not a list that is missing. Whether the
         # syllabus has literature at all is judged by the other Resources criteria.
         return result(
-            ResultStatus.cannot_verify,
-            "",
-            "Cannot verify this criterion because no literature list could be read from the syllabus.",
-            "Give the literature its own section (Основная литература / Core literature) so each title can be "
-            "looked up in the Narxoz Scientific Library.",
+            ResultStatus.cannot_verify, "", lambda lang: (say("no_list", lang), say("no_list_fix", lang))
         )
     checked = [r for r in considered if r.status in ("held", "no_copies", "not_found")]
     if not checked:
@@ -292,8 +298,7 @@ def criterion_result(
         return result(
             ResultStatus.cannot_verify,
             "",
-            f"Cannot verify this criterion because the library catalogue could not be searched ({why}).",
-            "Run this criterion again when the library catalogue is reachable.",
+            lambda lang: (say("unavailable", lang, why=why), say("unavailable_fix", lang)),
         )
     held = [r for r in checked if r.status == "held"]
     missing = [r for r in checked if r.status != "held"]
@@ -304,37 +309,34 @@ def criterion_result(
         status = ResultStatus.partial
     else:
         status = ResultStatus.not_compliant
+    unchecked = len(considered) - len(checked)
+    count = "count_core" if any(r.kind == "core" for r in report.references) else "count_all"
 
-    def held_line(r: ReferenceResult) -> str:
-        where = f"{r.copies} cop{'y' if r.copies == 1 else 'ies'}" if r.copies else "electronic version"
+    def held_line(r: ReferenceResult, lang: str) -> str:
+        if r.copies:
+            where = say("copy" if r.copies == 1 else "copies", lang, n=r.copies)
+        else:
+            where = say("electronic", lang)
         if r.other_edition:
-            where += f"; the library's edition differs: {r.other_edition}"
-        return f"- Held ({where}): {_short(r.text)}"
+            edition = r.other_edition.replace("edition", say("edition", lang))
+            where += say("other_edition", lang, edition=edition)
+        return say("held", lang, where=where, title=_short(r.text))
 
-    lines = [held_line(r) for r in held]
-    lines += [
-        f"- {'In the catalogue, no copies' if r.status == 'no_copies' else 'Not found'}: {_short(r.text)}"
-        for r in missing
-    ]
-    unchecked = [r for r in considered if r not in checked]
-    scope = "core titles" if any(r.kind == "core" for r in report.references) else "titles"
-    explanation = (
-        f"{len(held)} of {len(checked)} {scope} are held by the Narxoz Scientific Library.\n"
-        + "\n".join(lines)
-    )
-    if unchecked:
-        explanation += f"\n{len(unchecked)} {_NOT_CHECKED}"
-    recommendation = (
-        "No change needed."
-        if not missing
-        else "Replace the titles the library does not hold with ones it does, or ask the library to acquire them: "
-        + "; ".join(_short(r.text, 80) for r in missing[:5])
-        + ("; …" if len(missing) > 5 else "")
-    )
-    if any(_LATIN_TITLE.match(r.text) for r in missing):
-        recommendation += (
-            ". The search does not recognise translations: if the library holds a Russian or Kazakh translation "
-            "of a title, name that translation in the syllabus."
-        )
-    evidence = "\n".join(r.text for r in checked[:3])
-    return result(status, evidence, explanation, recommendation)
+    def texts(lang: str) -> tuple[str, str]:
+        lines = [say(count, lang, held=len(held), total=len(checked))]
+        lines += [held_line(r, lang) for r in held]
+        lines += [
+            say("no_copies" if r.status == "no_copies" else "not_found", lang, title=_short(r.text))
+            for r in missing
+        ]
+        if unchecked:
+            lines.append(say("not_checked", lang, n=unchecked))
+        if not missing:
+            return "\n".join(lines), say("no_change", lang)
+        titles = "; ".join(_short(r.text, 80) for r in missing[:5]) + ("; …" if len(missing) > 5 else "")
+        recommendation = say("replace", lang, titles=titles)
+        if any(_LATIN_TITLE.match(r.text) for r in missing):
+            recommendation += say("translation_hint", lang)
+        return "\n".join(lines), recommendation
+
+    return result(status, "\n".join(r.text for r in checked[:3]), texts)

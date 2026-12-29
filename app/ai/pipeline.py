@@ -314,7 +314,18 @@ async def evaluate(
 
     await on_phase(Progress(RECOMMENDATIONS, len(specs), len(batches), len(batches)))
     if CheckKind.recommendations not in checks:
-        ordered = [r.model_copy(update={"recommendation": ""}) for r in ordered]
+        ordered = [
+            r.model_copy(
+                update={
+                    "recommendation": "",
+                    "translations": {
+                        lang: t.model_copy(update={"recommendation": ""})
+                        for lang, t in r.translations.items()
+                    },
+                }
+            )
+            for r in ordered
+        ]
 
     return EvaluationOutput(
         technical=report,

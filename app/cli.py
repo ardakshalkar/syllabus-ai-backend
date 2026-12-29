@@ -5,7 +5,8 @@
 `python -m app.cli import-users users.csv`, `python -m app.cli import-programs [--dry-run] [--code 6B04103]`,
 `python -m app.cli import-study-plans var/study_plans.json [--dry-run]`,
 `python -m app.cli import-passports var/passports.json [--dry-run]`.
-Re-find courses' programs in the active study plans: `python -m app.cli link-plans`."""
+Re-find courses' programs in the active study plans: `python -m app.cli link-plans`.
+Look literature up in the library again: `python -m app.cli recheck-library [--dry-run]`."""
 
 import argparse
 import asyncio
@@ -408,6 +409,21 @@ async def _link_authors(dry_run: bool) -> None:
         print(f"  {status}: {n}")
 
 
+async def _recheck_library(semester: str | None, limit: int | None, dry_run: bool) -> None:
+    """Look the literature of the checked syllabi up in the library again; no AI is asked."""
+    from app.services import library_recheck
+
+    report = await library_recheck.recheck(
+        semester=semester, limit=limit, dry_run=dry_run, say=lambda s: print(s, flush=True)
+    )
+    print(("dry run, nothing saved: " if dry_run else "") + f"{sum(report.counts.values())} syllabi")
+    for outcome, n in report.counts.most_common():
+        print(f"  {outcome}: {n}")
+    if report.stopped:
+        print("stopped: the library does not answer. Run this again later.")
+        raise SystemExit(1)
+
+
 async def _main(args: argparse.Namespace) -> None:
     await init_mongo()
     try:
@@ -448,6 +464,8 @@ async def _main(args: argparse.Namespace) -> None:
                 print(f"courses some study plan lists: {await sp.relink_courses(session)}")
         elif args.command == "link-authors":
             await _link_authors(args.dry_run)
+        elif args.command == "recheck-library":
+            await _recheck_library(args.semester, args.limit, args.dry_run)
         elif args.command == "drive-check":
             if not await _drive_check(args.folder, args.write):
                 raise SystemExit(1)
@@ -603,6 +621,13 @@ def main() -> None:
         help="match each Drive syllabus to its professor's account from the lecturer row of its stored text",
     )
     authors.add_argument("--dry-run", action="store_true", help="count each outcome, change nothing")
+    literature = sub.add_parser(
+        "recheck-library",
+        help="look the literature of checked syllabi up in the library again, without the AI (free)",
+    )
+    literature.add_argument("--semester", help='only this semester, e.g. "Fall 2026"')
+    literature.add_argument("--limit", type=int, metavar="N", help="only the first N syllabi, to try it out")
+    literature.add_argument("--dry-run", action="store_true", help="search and report, change nothing")
     check = sub.add_parser(
         "drive-check", help="check the Google Drive credentials and folders (GOOGLE_DRIVE_SETUP.md)"
     )
