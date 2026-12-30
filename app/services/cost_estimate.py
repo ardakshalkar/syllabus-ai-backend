@@ -56,6 +56,7 @@ from app.models import (
 )
 from app.services import ai_servers, check_mode, checks
 from app.services.check_mode import CheckMode
+from app.services.syllabus_counts import counted
 from app.storage import files
 
 log = logging.getLogger(__name__)
@@ -450,8 +451,7 @@ async def count_new_files(limit_s: float = COUNT_RUN_S) -> int:
                         .join(Syllabus, Syllabus.id == SyllabusVersion.syllabus_id)
                         .where(
                             SyllabusVersion.version == Syllabus.current_version,
-                            Syllabus.drive_missing_at.is_(None),
-                            Syllabus.inclusion == "active",
+                            counted(),
                         )
                     )
                 ).all()

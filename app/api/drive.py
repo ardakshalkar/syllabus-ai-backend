@@ -21,6 +21,7 @@ from app.schemas.catalog import (
 from app.services import drive_admin, drive_catalog
 from app.services.drive_admin import DriveSettingsError
 from app.services.drive_setup import setup_shared_folder
+from app.services.syllabus_counts import live
 from app.workers import dispatch
 
 router = APIRouter(prefix="/drive", tags=["drive"])
@@ -148,9 +149,9 @@ async def sync_status(principal: CurrentUser, session: DbSession):
         (
             await session.execute(
                 sa.select(Syllabus.folder_id, sa.func.count())
-                .where(Syllabus.folder_id.in_([f.id for f, _ in rows]),
-                    Syllabus.drive_missing_at.is_(None),
-                    Syllabus.excluded_at.is_(None),
+                .where(
+                    Syllabus.folder_id.in_([f.id for f, _ in rows]),
+                    live(),
                 )
                 .group_by(Syllabus.folder_id)
             )

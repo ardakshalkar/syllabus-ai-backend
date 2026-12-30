@@ -285,6 +285,7 @@ class OverviewSchool(Schema):
     school_id: uuid.UUID
     school_name: str
     found: int
+    waiting: int = Field(default=0, description="of the found ones, files waiting for the School's choice")
     checked: int
     needs_revision: int
     awaiting_approval: int

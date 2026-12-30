@@ -33,6 +33,7 @@ from app.models import (
 from app.services import check_mode, run_live
 from app.services.checks import create_run, refresh_ai_status
 from app.services.notifications import notify, users_with_role
+from app.services.syllabus_counts import counted
 from app.workers import dispatch
 
 FINISHED = (SessionItemStatus.done, SessionItemStatus.failed, SessionItemStatus.cancelled)
@@ -177,9 +178,7 @@ async def _resolve_versions(session: AsyncSession, cs: CheckSession) -> list[tup
     query = query.where(
         Syllabus.semester == cs.semester,
         SyllabusVersion.version == Syllabus.current_version,
-        Syllabus.drive_missing_at.is_(None),  # its file left Google Drive
-        Syllabus.inclusion == "active",  # not one waiting for the School's answer, or left out
-        Syllabus.excluded_at.is_(None),  # an administrator left it out
+        counted(),
     )
     if cs.only_unchecked:
         # Checked, needing revision, or being checked right now: none of those is waiting for the AI. Nor is a file

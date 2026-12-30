@@ -38,6 +38,11 @@ class SyllabusOut(Schema):
     drive_missing: bool = Field(default=False, description="the file is no longer in its Drive folder")
     excluded: bool = Field(default=False, description="a School administrator left it out of the system")
     exclusion_reason: str | None = None
+    inclusion: str = Field(
+        default="active",
+        description="active: checked and counted; pending: waits for the School to say which file of the course "
+        "counts; excluded: the School chose another file",
+    )
     last_checked_version: int | None = None
     external_model: str | None = Field(
         default=None, description="set when its latest check was made by a person's own AI (External AI)"

@@ -12,10 +12,10 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 from fastapi import APIRouter, HTTPException, Response, status
 
-from app.auth.rbac import Principal, forbidden
+from app.auth.rbac import Principal, forbidden, syllabus_filter
 from app.deps import CurrentUser, DbSession
 from app.enums import AiStatus, Role
-from app.models import CheckSession, Program, RoleAssignment, School, Semester, Syllabus, UploadFolder
+from app.models import CheckSession, Course, Program, RoleAssignment, School, Semester, Syllabus, UploadFolder
 from app.schemas.semester import (
     CopyIn,
     CopyOut,
@@ -26,6 +26,7 @@ from app.schemas.semester import (
     SemesterPatch,
 )
 from app.services import course_list
+from app.services.syllabus_counts import counted
 
 router = APIRouter(tags=["semesters"])
 
@@ -46,12 +47,14 @@ async def _in_use(session: DbSession) -> dict[str, int]:
     return {name: n for name, n in rows.all()}
 
 
-async def _check_progress(session: DbSession) -> dict[str, tuple[int, int]]:
-    """Per semester: syllabi that count (not left out) and how many of those the AI has finished checking."""
+async def _check_progress(session: DbSession, principal: Principal) -> dict[str, tuple[int, int]]:
+    """Per semester, of the syllabi this person sees: those the AI checks, and how many it has finished."""
     done = sa.func.count().filter(Syllabus.ai_status.in_([AiStatus.checked, AiStatus.needs_revision]))
     rows = await session.execute(
         sa.select(Syllabus.semester, sa.func.count(), done)
-        .where(Syllabus.excluded_at.is_(None))
+        .join(Course, Course.id == Syllabus.course_id)
+        .join(Program, Program.id == Course.program_id)
+        .where(counted(), syllabus_filter(principal))
         .group_by(Syllabus.semester)
     )
     return {name: (total, checked) for name, total, checked in rows.all()}
@@ -80,7 +83,7 @@ async def list_semesters(principal: CurrentUser, session: DbSession) -> list[Sem
         query = query.where(Semester.status != "draft")
     rows = (await session.scalars(query)).all()
     used = await _in_use(session)
-    progress = await _check_progress(session)
+    progress = await _check_progress(session, principal)
     return [_out(s, used, progress) for s in rows]
 
 
@@ -101,7 +104,7 @@ async def create_semester(body: SemesterIn, principal: CurrentUser, session: DbS
     if body.is_current:
         await _make_current(session, semester)
     await session.commit()
-    return _out(semester, await _in_use(session), await _check_progress(session))
+    return _out(semester, await _in_use(session), await _check_progress(session, principal))
 
 
 @router.patch("/semesters/{semester_id}", response_model=SemesterOut)
@@ -139,7 +142,7 @@ async def update_semester(
             "A semester stops being current only when another one is made current",
         )
     await session.commit()
-    return _out(semester, await _in_use(session), await _check_progress(session))
+    return _out(semester, await _in_use(session), await _check_progress(session, principal))
 
 
 @router.delete("/semesters/{semester_id}", status_code=status.HTTP_204_NO_CONTENT)
