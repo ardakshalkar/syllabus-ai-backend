@@ -14,6 +14,10 @@ class SeverityCounts(Schema):
     """Syllabi of a scope by their worst finding, and those with no result."""
 
     found: int
+    waiting: int = Field(
+        default=0,
+        description="files not in found: one of several of a course, until the School says which one counts",
+    )
     checked: int
     with_critical: int = Field(description="checked syllabi with at least one critical finding")
     major_only: int = Field(description="checked syllabi whose worst finding is major")

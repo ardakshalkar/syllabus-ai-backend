@@ -12,13 +12,23 @@ from typing import Any, Literal
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.rbac import Principal
+from app.auth.rbac import Principal, syllabus_filter
 from app.documents import AssessmentResultDoc
 from app.enums import ISSUE_STATUSES, AiStatus, ResultStatus, RunStatus, Severity, severity
-from app.models import AssessmentRun, Criterion, CriterionOutcome, School, Syllabus, SyllabusVersion
+from app.models import (
+    AssessmentRun,
+    Course,
+    Criterion,
+    CriterionOutcome,
+    Program,
+    School,
+    Syllabus,
+    SyllabusVersion,
+)
 from app.services import analytics
 from app.services.rubric import LoadedRubric, load_rubric
 from app.services.syllabi import external_model, syllabus_rows_query
+from app.services.syllabus_counts import waiting
 
 # The most courses one report holds, as a guard against a runaway request rather than a working limit: a whole
 # university semester is several hundred courses and its PDF still renders in seconds. Beyond it it is refused.
@@ -72,6 +82,22 @@ async def _rows(session: AsyncSession, principal: Principal, semester: str, scho
     return (await session.execute(query)).all()
 
 
+async def _waiting(
+    session: AsyncSession, principal: Principal, semester: str, school_id: uuid.UUID | None
+) -> dict[uuid.UUID, int]:
+    """Per School: the files this page leaves out because the School has not said which one of a course counts."""
+    query = (
+        sa.select(Program.school_id, sa.func.count(Syllabus.id))
+        .join(Course, Course.program_id == Program.id)
+        .join(Syllabus, Syllabus.course_id == Course.id)
+        .where(Syllabus.semester == semester, waiting(), syllabus_filter(principal))
+        .group_by(Program.school_id)
+    )
+    if school_id:
+        query = query.where(Program.school_id == school_id)
+    return dict((await session.execute(query)).tuples().all())
+
+
 async def _top_issue(
     session: AsyncSession, principal: Principal, semester: str, school_id: uuid.UUID | None, per: str
 ) -> dict[uuid.UUID, dict]:
@@ -117,6 +143,7 @@ async def summary(
     issues = await analytics.frequent_issues(
         session, principal, semester=semester, school_id=school_id, limit=100
     )
+    undecided = await _waiting(session, principal, semester, school_id)
     top_by_school = await _top_issue(session, principal, semester, school_id, "school")
 
     attention: list[dict] = []
@@ -146,12 +173,16 @@ async def summary(
         "semester": semester,
         "school_id": school_id,
         "school_name": names.get(school_id) if school_id else None,
-        "totals": _counts([r.Syllabus for r in rows], sum(external_by_school.values())),
+        "totals": {
+            **_counts([r.Syllabus for r in rows], sum(external_by_school.values())),
+            "waiting": sum(undecided.values()),
+        },
         "schools": [
             {
                 "school_id": sid,
                 "school_name": names[sid],
                 **_counts(syllabi, external_by_school[sid]),
+                "waiting": undecided.get(sid, 0),
                 "top_issue": top_by_school.get(sid),
             }
             for sid, syllabi in sorted(by_school.items(), key=lambda kv: names[kv[0]])

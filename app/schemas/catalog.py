@@ -265,7 +265,15 @@ class CollectionFolderOut(Schema):
     drive_folder_id: str | None
     drive_link: str | None
     status: FolderStatus
-    found: int
+    found: int = Field(description="its syllabi in use: the file is in Drive and not left out")
+    waiting: int = Field(
+        default=0,
+        description="of those, files no check takes until the School says which file of the course counts",
+    )
+    held: int = Field(
+        default=0,
+        description="every syllabus kept for it, also gone from Drive or left out: what removing it deletes",
+    )
     checked: int
     at_head: int = Field(description="its syllabi waiting on a Head of Program")
     at_kok: int = Field(description="its syllabi waiting on KOK")
@@ -379,7 +387,12 @@ class CollectionSchoolOut(Schema):
     school_name: str
     folders: list[CollectionFolderOut]
     found: int = Field(
-        description="syllabi of the School's courses this semester, whichever way they arrived"
+        description="syllabi in use of the School's courses this semester, whichever way they arrived; "
+        "found less waiting is what a check of everything takes"
+    )
+    waiting: int = Field(
+        default=0,
+        description="of those, files no check takes until the School says which file of the course counts",
     )
     checked: int
     at_head: int

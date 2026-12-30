@@ -56,6 +56,7 @@ from app.services.plan_coverage import YEARS, academic_term, course_key
 from app.services.program_import import normalize_code
 from app.services.program_links import normalize_name
 from app.services.study_plans import code_key, syllabus_header
+from app.services.syllabus_counts import live
 
 ENTITY = "semester-course"
 
@@ -192,8 +193,7 @@ async def _found(
             )
             .where(
                 Syllabus.semester == semester,
-                Syllabus.drive_missing_at.is_(None),
-                Syllabus.inclusion != "excluded",
+                live(),
                 *([Syllabus.id.in_(syllabus_ids)] if syllabus_ids is not None else []),
             )
             .order_by(Course.name)

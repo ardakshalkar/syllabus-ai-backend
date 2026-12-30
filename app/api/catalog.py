@@ -67,6 +67,7 @@ from app.schemas.catalog import (
 )
 from app.services import catalog_edit, course_list, drive_admin, drive_catalog, notifications
 from app.services.sessions import ensure_can_manage, settle_open_sessions
+from app.services.syllabus_counts import counted, live, waiting
 from app.storage import drive, drive_config
 from app.storage.drive import GONE_HINT, explain_folder_error, folder_exists, share_hint
 from app.workers import dispatch
@@ -757,16 +758,18 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     ):
         by_school.setdefault(f.school_id, []).append(f)
 
-    checked_status = Syllabus.ai_status.in_([AiStatus.checked, AiStatus.needs_revision])
+    checked_status = sa.and_(counted(), Syllabus.ai_status.in_([AiStatus.checked, AiStatus.needs_revision]))
     # How far each syllabus has come: found, checked by the AI, waiting on a Head, waiting on KOK, approved.
     counts = (
-        sa.func.count(Syllabus.id),
+        sa.func.count(Syllabus.id).filter(live()),
         sa.func.count(Syllabus.id).filter(checked_status),
-        sa.func.count(Syllabus.id).filter(Syllabus.approval_stage == ApprovalStage.head_review),
-        sa.func.count(Syllabus.id).filter(Syllabus.approval_stage == ApprovalStage.kok_review),
-        sa.func.count(Syllabus.id).filter(Syllabus.approval_stage == ApprovalStage.approved),
+        sa.func.count(Syllabus.id).filter(live(), Syllabus.approval_stage == ApprovalStage.head_review),
+        sa.func.count(Syllabus.id).filter(live(), Syllabus.approval_stage == ApprovalStage.kok_review),
+        sa.func.count(Syllabus.id).filter(live(), Syllabus.approval_stage == ApprovalStage.approved),
+        # Of the found ones, those no check takes until the School says which file of the course counts.
+        sa.func.count(Syllabus.id).filter(waiting()),
     )
-    zero = (0, 0, 0, 0, 0)
+    zero = (0, 0, 0, 0, 0, 0)
     # Per folder: the syllabi that arrived through it.
     per_folder = {
         row[0]: tuple(row[1:])
@@ -778,6 +781,18 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
             )
         ).all()
     }
+    # Per folder: every syllabus kept for it, also one whose file left Drive or was left out.
+    held: dict[uuid.UUID | None, int] = dict(
+        (
+            await session.execute(
+                sa.select(Syllabus.folder_id, sa.func.count(Syllabus.id))
+                .where(Syllabus.semester == semester, Syllabus.folder_id.is_not(None))
+                .group_by(Syllabus.folder_id)
+            )
+        )
+        .tuples()
+        .all()
+    )
     # Per folder: what the AI made of its syllabi, and how many it is checking right now.
     ai_per_folder = {
         row[0]: tuple(row[1:])
@@ -786,8 +801,8 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 sa.select(
                     Syllabus.folder_id,
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.issues > 0),
-                    sa.func.count(Syllabus.id).filter(Syllabus.ai_status == AiStatus.cannot_check),
-                    sa.func.count(Syllabus.id).filter(Syllabus.ai_status == AiStatus.processing),
+                    sa.func.count(Syllabus.id).filter(counted(), Syllabus.ai_status == AiStatus.cannot_check),
+                    sa.func.count(Syllabus.id).filter(counted(), Syllabus.ai_status == AiStatus.processing),
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.critical_issues > 0),
                 )
                 .where(Syllabus.semester == semester, Syllabus.folder_id.is_not(None))
@@ -859,11 +874,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     # What the AI made of each School's syllabi, beyond checked: how many have findings, how many it could not read.
     # "Remaining" is counted exactly as a session with only_unchecked selects (app/services/sessions.py),
     # so the number offered beside "Check remaining" is the number that check will take.
-    waiting = sa.and_(
-        Syllabus.ai_status == AiStatus.not_checked,
-        Syllabus.drive_missing_at.is_(None),
-        Syllabus.excluded_at.is_(None),
-    )
+    unchecked = sa.and_(counted(), Syllabus.ai_status == AiStatus.not_checked)
     results = {
         school_id: (findings, unreadable, remaining, critical)
         for school_id, findings, unreadable, remaining, critical in (
@@ -871,12 +882,8 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 sa.select(
                     Program.school_id,
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.issues > 0),
-                    sa.func.count(Syllabus.id).filter(
-                        Syllabus.ai_status == AiStatus.cannot_check,
-                        Syllabus.drive_missing_at.is_(None),
-                        Syllabus.excluded_at.is_(None),
-                    ),
-                    sa.func.count(Syllabus.id).filter(waiting),
+                    sa.func.count(Syllabus.id).filter(counted(), Syllabus.ai_status == AiStatus.cannot_check),
+                    sa.func.count(Syllabus.id).filter(unchecked),
                     sa.func.count(Syllabus.id).filter(checked_status, Syllabus.critical_issues > 0),
                 )
                 .join(Course, Course.program_id == Program.id)
@@ -941,7 +948,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
     for school in schools:
         folders = []
         for f in by_school.get(school.id, []):
-            found, checked, at_head, at_kok, approved = per_folder.get(f.id, zero)
+            found, checked, at_head, at_kok, approved, undecided = per_folder.get(f.id, zero)
             with_findings, cannot_check, processing, with_critical = ai_per_folder.get(f.id, (0, 0, 0, 0))
             folders.append(
                 CollectionFolderOut(
@@ -953,6 +960,8 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                     else None,
                     status=f.status,
                     found=found,
+                    waiting=undecided,
+                    held=held.get(f.id, 0),
                     checked=checked,
                     at_head=at_head,
                     at_kok=at_kok,
@@ -971,7 +980,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                     check_count=check_count.get(f.id, 0),
                 )
             )
-        found, checked, at_head, at_kok, approved = per_school.get(school.id, zero)
+        found, checked, at_head, at_kok, approved, undecided = per_school.get(school.id, zero)
         checking_total, checking_done = checking.get(school.id, (0, 0))
         rows.append(
             CollectionSchoolOut(
@@ -979,6 +988,7 @@ async def collection(semester: str, principal: CurrentUser, session: DbSession):
                 school_name=school.name,
                 folders=folders,
                 found=found,
+                waiting=undecided,
                 checked=checked,
                 at_head=at_head,
                 at_kok=at_kok,

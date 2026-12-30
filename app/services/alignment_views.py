@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.schemas import alignment as out
 from app.services import program_links
+from app.services.syllabus_counts import counted
 
 
 def graded(basis: str | None, count: int) -> bool:
@@ -169,9 +170,7 @@ async def checked_syllabi(
         .join(AssessmentRun, AssessmentRun.version_id == SyllabusVersion.id)
         .where(
             Syllabus.semester == semester,
-            Syllabus.drive_missing_at.is_(None),
-            Syllabus.inclusion == "active",  # not one waiting for the School or left out
-            Syllabus.excluded_at.is_(None),
+            counted(),
             AssessmentRun.status == RunStatus.completed,
         )
     )

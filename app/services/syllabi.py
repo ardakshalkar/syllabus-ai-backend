@@ -22,6 +22,7 @@ from app.models import (
     UploadFolder,
     User,
 )
+from app.services.syllabus_counts import counted
 from app.storage import files
 
 
@@ -180,6 +181,8 @@ class SyllabusFilters:
     folder_id: uuid.UUID | None = None
     # Syllabi an administrator left out are hidden unless asked for.
     include_excluded: bool = False
+    # Only those an AI check takes, not ones waiting for the School's choice.
+    counted: bool = False
 
 
 def syllabus_rows_query(principal: Principal, *, filtered: bool = True) -> sa.Select:
@@ -271,6 +274,11 @@ def apply_filters(query: sa.Select, f: SyllabusFilters, principal: Principal) ->
         query = query.where(Syllabus.drive_missing_at.is_(None))
     if not f.include_excluded:
         query = query.where(Syllabus.excluded_at.is_(None))
+        # A file the School set aside for another one is in no count, but its professor still finds it.
+        if not (f.mine or f.course_id):
+            query = query.where(Syllabus.inclusion != "excluded")
+    if f.counted:
+        query = query.where(counted())
     return query
 
 
@@ -333,6 +341,7 @@ def row_to_dict(row: sa.Row) -> dict:
         "drive_missing": s.drive_missing_at is not None,
         "excluded": s.excluded_at is not None,
         "exclusion_reason": s.exclusion_reason,
+        "inclusion": s.inclusion,
         "last_checked_version": row.last_checked_version,
         "external_model": external_model(row.latest_trigger, row.latest_model),
         # The file changed in Drive after its last completed check: the current version is not checked yet.

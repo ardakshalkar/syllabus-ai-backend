@@ -3,18 +3,24 @@
 from datetime import UTC, datetime
 
 from app.db import pg
-from app.enums import VersionSource
+from app.enums import AiStatus, Role, SessionScope, VersionSource
 from app.models import (
+    CheckSession,
     Course,
     CourseProgram,
     LinkSource,
     Program,
     ProgramDiscipline,
     ProgramOutcome,
+    RoleAssignment,
+    School,
+    Semester,
     Syllabus,
     SyllabusVersion,
+    UploadFolder,
+    User,
 )
-from app.services import syllabus_coverage
+from app.services import sessions, syllabus_coverage
 
 SEMESTER = "Fall 2026"
 
@@ -145,3 +151,99 @@ async def test_the_school_decides_and_a_decision_stays(ref, client_for):
     assert (
         await admin.put(f"/syllabi/{ids['tax']}/inclusion", json={"inclusion": "maybe"})
     ).status_code == 422
+
+
+async def test_every_screen_counts_the_same_syllabi(ref, client_for):
+    """Found is the files in use, on every screen; what is checked leaves out the ones waiting for the School."""
+    ids = await _setup(ref)
+    digital = ref["schools"]["digital"]
+    async with pg.session_scope() as session:
+        await syllabus_coverage.resolve(session, SEMESTER)  # civil-old waits
+        folder = UploadFolder(school_id=digital.id, path="Digital / Fall", semester=SEMESTER)
+        session.add(folder)
+        session.add(Semester(name=SEMESTER))
+        await session.flush()
+        for slug in ("civil-old", "civil-new", "tax", "stray"):
+            (await session.get(Syllabus, ids[slug])).folder_id = folder.id
+        tax = await session.get(Syllabus, ids["tax"])
+        tax.ai_status, tax.issues = AiStatus.checked, 0
+        # Two more that no number is about: one left Drive, one was left out.
+        placeholder = ref["programs"]["cs"].id
+        for slug, gone in (
+            ("moved", {"drive_missing_at": datetime.now(UTC)}),
+            ("out", {"excluded_at": datetime.now(UTC)}),
+        ):
+            course = Course(slug=slug, name=slug, program_id=placeholder, credits=3)
+            session.add(course)
+            await session.flush()
+            session.add(
+                Syllabus(
+                    course_id=course.id,
+                    language="en",
+                    semester=SEMESTER,
+                    current_version=1,
+                    folder_id=folder.id,
+                    ai_status=AiStatus.checked,
+                    issues=1,
+                    **gone,
+                )
+            )
+
+    params = {"semester": SEMESTER}
+    for who in ("provost", "admin.digital"):
+        client = client_for(ref["users"][who])
+        rows = (await client.get("/collection", params=params)).json()
+        school = next(r for r in rows if r["school_id"] == str(digital.id))
+        assert [school[k] for k in ("found", "waiting", "checked", "remaining")] == [4, 1, 1, 2], who
+        row = next(f for f in school["folders"] if f["path"] == "Digital / Fall")
+        assert [row[k] for k in ("found", "waiting", "checked", "with_findings", "held")] == [4, 1, 1, 0, 6]
+
+        everything = (await client.get("/syllabi", params=params)).json()
+        assert everything["total"] == 4
+        assert sorted(s["inclusion"] for s in everything["items"]) == ["active"] * 3 + ["pending"]
+        to_check = (await client.get("/syllabi", params={**params, "counted": True})).json()
+        assert to_check["total"] == 3
+
+        totals = (await client.get("/analysis", params=params)).json()["totals"]
+        assert [totals[k] for k in ("found", "waiting", "checked")] == [3, 1, 1]
+        overview = (await client.get("/overview", params=params)).json()
+        mine = next(r for r in overview if r["school_id"] == str(digital.id))
+        assert [mine[k] for k in ("found", "waiting", "checked")] == [4, 1, 1]
+        course_list = (await client.get("/course-list", params=params)).json()["schools"]
+        listed = next(s for s in course_list if s["school_id"] == str(digital.id))
+        names = {s["id"] for s in listed["found"]} | {s["id"] for p in listed["programs"] for s in p["found"]}
+        assert len(names) == 4
+
+        picker = next(s for s in (await client.get("/semesters")).json() if s["name"] == SEMESTER)
+        assert (picker["syllabi_total"], picker["syllabi_checked"]) == (3, 1)
+
+    # A file set aside for another one leaves the counts, and is still there for whoever opens its course.
+    async with pg.session_scope() as session:
+        old = await session.get(Syllabus, ids["civil-old"])
+        old.inclusion = "excluded"
+        course_id = str(old.course_id)
+    provost = client_for(ref["users"]["provost"])
+    assert (await provost.get("/syllabi", params=params)).json()["total"] == 3
+    assert (await provost.get("/syllabi", params={**params, "course_id": course_id})).json()["total"] == 1
+
+    # What a check of the School takes is what the button beside it says.
+    async with pg.session_scope() as session:
+        probe = CheckSession(
+            scope_type=SessionScope.school,
+            scope_ref=digital.id,
+            semester=SEMESTER,
+            only_unchecked=True,
+            only_checked=False,
+        )
+        assert len(await sessions._resolve_versions(session, probe)) == 2
+
+    # Another School's administrator sees their own numbers in the semester picker, not the university's.
+    async with pg.session_scope() as session:
+        school = School(slug="other-school", name="Other School")
+        person = User(email="other.admin@example.test", name="Other Admin")
+        session.add_all([school, person])
+        await session.flush()
+        session.add(RoleAssignment(user_id=person.id, role=Role.school_admin, school_id=school.id))
+    other = client_for(person)
+    picker = next(s for s in (await other.get("/semesters")).json() if s["name"] == SEMESTER)
+    assert (picker["syllabi_total"], picker["syllabi_checked"]) == (0, 0)

@@ -65,6 +65,7 @@ async def list_syllabi(
     ),
     include_missing: bool = Query(False, description="Also syllabi whose file left Google Drive"),
     include_excluded: bool = Query(False, description="Also syllabi a School administrator left out"),
+    counted: bool = Query(False, description="Only those an AI check takes, not ones waiting for the School"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
@@ -82,6 +83,7 @@ async def list_syllabi(
         include_missing,
         folder_id,
         include_excluded,
+        counted,
     )
     items, total = await syllabi.list_syllabi(session, principal, filters, limit=limit, offset=offset)
     return Page(items=items, total=total, limit=limit, offset=offset)

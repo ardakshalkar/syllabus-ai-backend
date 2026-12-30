@@ -21,15 +21,12 @@ from app.models import (
     Syllabus,
     SyllabusVersion,
 )
+from app.services.syllabus_counts import counted, live, waiting
 
 
 def in_analysis() -> list[sa.ColumnElement[bool]]:
-    """Syllabi the Analysis page speaks about: not left out of the semester, and still in their Drive folder."""
-    return [
-        Syllabus.drive_missing_at.is_(None),
-        Syllabus.inclusion == "active",
-        Syllabus.excluded_at.is_(None),
-    ]
+    """Syllabi the Analysis page speaks about."""
+    return [counted()]
 
 
 def _latest_runs(
@@ -209,19 +206,23 @@ async def overview(session: AsyncSession, principal: Principal, *, semester: str
                 School.id,
                 School.name,
                 sa.func.count(s.id).label("found"),
-                sa.func.count(s.id).filter(s.ai_status.in_([AiStatus.checked, AiStatus.needs_revision])),
-                sa.func.count(s.id).filter(s.ai_status == AiStatus.needs_revision),
+                sa.func.count(s.id).filter(
+                    counted(), s.ai_status.in_([AiStatus.checked, AiStatus.needs_revision])
+                ),
+                sa.func.count(s.id).filter(counted(), s.ai_status == AiStatus.needs_revision),
                 sa.func.count(s.id).filter(
                     s.approval_stage.in_([ApprovalStage.head_review, ApprovalStage.kok_review])
                 ),
                 sa.func.count(s.id).filter(s.approval_stage == ApprovalStage.approved),
                 sa.func.max(s.updated_at),
+                sa.func.count(s.id).filter(waiting()),
             )
             .select_from(School)
             .outerjoin(Program, Program.school_id == School.id)
             .outerjoin(Course, Course.program_id == Program.id)
             .outerjoin(
-                s, sa.and_(s.course_id == Course.id, s.semester == semester, syllabus_filter(principal))
+                s,
+                sa.and_(s.course_id == Course.id, s.semester == semester, live(), syllabus_filter(principal)),
             )
             .group_by(School.id, School.name)
             .having(listed)
@@ -233,13 +234,14 @@ async def overview(session: AsyncSession, principal: Principal, *, semester: str
             "school_id": sid,
             "school_name": name,
             "found": found,
+            "waiting": undecided,
             "checked": checked,
             "needs_revision": needs,
             "awaiting_approval": awaiting,
             "approved": approved,
             "last_activity": last,
         }
-        for sid, name, found, checked, needs, awaiting, approved, last in rows
+        for sid, name, found, checked, needs, awaiting, approved, last, undecided in rows
     ]
 
 

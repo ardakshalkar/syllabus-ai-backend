@@ -21,6 +21,7 @@ from app.models import (
     UploadFolder,
     User,
 )
+from app.services.syllabus_counts import live
 
 log = logging.getLogger(__name__)
 
@@ -96,8 +97,7 @@ async def school_ready(session: AsyncSession, school_id: uuid.UUID, semester: st
         .where(
             UploadFolder.school_id == school_id,
             Syllabus.semester == semester,
-            Syllabus.drive_missing_at.is_(None),
-            Syllabus.excluded_at.is_(None),
+            live(),
         )
     )
     if others or not found:
