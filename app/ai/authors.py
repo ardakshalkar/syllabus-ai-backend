@@ -139,6 +139,24 @@ def _person(part: str) -> str | None:
     return None
 
 
+# Only a person's name has one: "Амангельдовна", "Муратович", "Асанұлы", "Assetuly".
+_PATRONYMIC = re.compile(
+    r"(?:ович|евич|овна|евна|ична|[ұу]лы|[қк]ызы|ovich|evich|ovna|evna|uly|[kq]yzy)$", re.IGNORECASE
+)
+
+
+def folder_person(name: str) -> tuple[str | None, bool]:
+    """A folder's name read as a person's: the name (None: it cannot be one), and whether a patronymic proves it.
+    Without one, two capitalised words may as well be a course ("Academic Writing")."""
+    text = name.replace("_", " ").strip()
+    person = _person(text.title() if text.isupper() else text)
+    if person is None:
+        return None, False
+    certain = any(len(w) > 5 and _PATRONYMIC.search(w) for w in person.split())
+    # In capitals only a patronymic tells a name from a heading.
+    return (person if certain or not text.isupper() else None), certain
+
+
 def _people(value: str) -> list[str]:
     """The names in one cell: entries split by ';' or line breaks, each a name then its degrees and posts
     ("Name, PhD", "Name – senior lecturer", "PhD, Name"). Contact details are not part of a name."""

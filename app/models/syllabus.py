@@ -31,6 +31,7 @@ class Syllabus(UUIDPk, CreatedAt, Base):
     # The lecturers a Drive syllabus names in its own lecturer row: {"names": [...], "emails": [...]}
     # (app.ai.authors), and how they were matched to an account (services/syllabus_authors.py): "email", "name",
     # "ambiguous", "unmatched" or "manual" (an administrator chose; never changed by a new match). None: not read yet.
+    # "folder" in authors: the teacher whose Drive folder holds the file (services/drive_catalog.py), only shown.
     authors: Mapped[dict | None] = mapped_column(
         JSONB
     )  # jsonb, not json: a DISTINCT over syllabi compares it

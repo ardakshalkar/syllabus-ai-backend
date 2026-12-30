@@ -349,7 +349,9 @@ def test_adaptive_list_folder_tree_layouts():
     (root / "ОП Финансы" / "Налоги и налогообложение.docx").write_bytes(b"PKtax")
     # 4. Department and year hierarchy
     (root / "Бакалавриат" / "1 курс" / "Кафедра Экономики" / "Микроэкономика").mkdir(parents=True)
-    (root / "Бакалавриат" / "1 курс" / "Кафедра Экономики" / "Микроэкономика" / "Силлабус.docx").write_bytes(b"PKmicro")
+    (root / "Бакалавриат" / "1 курс" / "Кафедра Экономики" / "Микроэкономика" / "Силлабус.docx").write_bytes(
+        b"PKmicro"
+    )
     # 5. Language subfolder
     (root / "Химия" / "Казахское отделение").mkdir(parents=True)
     (root / "Химия" / "Казахское отделение" / "Силлабус.docx").write_bytes(b"PKchem")
@@ -387,3 +389,117 @@ def test_adaptive_list_folder_tree_layouts():
     assert "notes.txt" in skipped_paths
 
 
+def test_course_names_from_file_names():
+    name = drive_catalog.extract_discipline_from_filename
+    assert name("Силлабус А1 Итальянский 2026-2027 final.docx") == "А1 Итальянский"
+    assert name("Силлабус А1 немецкий, 2627.docx") == "А1 немецкий"
+    assert name("Силлабус_Дипломатический_этикет_и_протокол.docx") == "Дипломатический этикет и протокол"
+    assert name("PPH4104-ENG-1 Public Policy And Human Rights (PMC, 5 credits).docx") == (
+        "PPH4104-ENG-1 Public Policy And Human Rights"
+    )
+    assert name("Syllabus _ Democracy and Human Rights.docx") == "Democracy and Human Rights"
+    # A language is a tag after a course's name, but part of a language course's name.
+    assert name("Силлабус Алгоритмизация русский.docx") == "Алгоритмизация"
+    assert name("Силлабус А1 английский.docx") == "А1 английский"
+    assert name("Syllabus Business English 2026.docx") == "Business English"
+    assert name("История Казахстана.docx") == "История Казахстана"
+    assert name("Syllabus Software Engineering.docx") == "Software Engineering"
+
+
+def test_teacher_folders():
+    def teachers(*names, people=()):
+        found = drive_catalog.teacher_folders({n: (n, None) for n in names}, people)
+        return {n for n in names if n in found}
+
+    assert teachers("Биркенова Куляш Амангельдовна", "Имран Икбал", "Экономическая теория") == {
+        "Биркенова Куляш Амангельдовна",
+        "Имран Икбал",
+    }
+    assert teachers("МАУЛЕНОВА ЕСЕНКУЛ МУСАБЕКОВНА", "Berlikozha Bauyrzhan Assetuly") != set()
+    # Two capitalised words alone prove nothing; a known name does, in either script.
+    assert teachers("Имран Икбал", "Academic Writing", "Корпоративные Финансы") == set()
+    assert teachers("Имран Икбал", "Физика", people=["Imran Iqbal"]) == {"Имран Икбал"}
+
+
+async def test_teacher_folders_name_courses_by_their_files(ref, client_for, monkeypatch):
+    """A School may keep a folder per teacher: the course is what the file says, the teacher is shown beside it."""
+    root = get_settings().drive_stub_root / f"teachers-{uuid.uuid4().hex[:8]}"
+    files = {
+        "Биркенова Куляш Амангельдовна/Силлабус А1 Итальянский 2026-2027 final.docx": "А1 Итальянский",
+        "Имран Икбал/Syllabus _ Democracy and Human Rights.docx": "Democracy and Human Rights",
+        "Имран Икбал/PPH4104-ENG-1 Public Policy (PMC, 5 credits).docx": "PPH4104-ENG-1 Public Policy",
+        "Имран Икбал/Рус/Силлабус.docx": "Имран Икбал",
+        "Кафедра языков/Мауленова Есенкул Мусабековна/Силлабус А1 немецкий, 2627.docx": "А1 немецкий",
+        "Базы данных/Омаров Мират Муратович/Силлабус.docx": "Базы данных",
+    }
+    for i, path in enumerate(files):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(b"PK%d" % i)
+    async with pg.session_scope() as session:
+        folder = UploadFolder(
+            school_id=ref["schools"]["digital"].id, semester="Fall 2031", path="x", drive_folder_id=root.name
+        )
+        session.add(folder)
+        await session.flush()
+        folder_id = folder.id
+
+    async def rows():
+        async with pg.session_scope() as session:
+            found = await session.execute(
+                sa.select(Course, Syllabus)
+                .join(Syllabus, Syllabus.course_id == Course.id)
+                .where(Syllabus.folder_id == folder_id)
+            )
+            return {c.discipline: (c, s) for c, s in found.tuples()}
+
+    # First read as before the fix: every folder taken for a course.
+    with monkeypatch.context() as m:
+        m.setattr(drive_catalog, "teacher_folders", lambda *_: set())
+        m.setattr(drive_catalog, "folder_person", lambda _: (None, False))
+        await drive_catalog.sync_folder(folder_id)
+    async with pg.session_scope() as session:
+        before = dict(
+            (
+                await session.execute(
+                    sa.select(Syllabus.id, Syllabus.updated_at).where(Syllabus.folder_id == folder_id)
+                )
+            )
+            .tuples()
+            .all()
+        )
+    assert "Имран Икбал" in await rows()
+
+    # The next read renames them, and changes nothing else.
+    report = await drive_catalog.sync_folder(folder_id)
+    assert (report.error, report.added, report.unchanged) == (None, 0, 6)
+    now = await rows()
+    assert set(now) == set(files.values())
+    assert {s.id: s.updated_at for _, s in now.values()} == before
+    assert all(s.professor_id is None and s.author_match is None for _, s in now.values())
+
+    client = client_for(ref["users"]["provost"])
+    params = {"semester": "Fall 2031", "q": "икбал"}
+    shown = (await client.get("/syllabi", params=params)).json()["items"]
+    assert {(s["discipline"], s["professor_name"]) for s in shown} == {
+        ("Democracy and Human Rights", "Имран Икбал"),
+        ("PPH4104-ENG-1 Public Policy", "Имран Икбал"),
+        ("Имран Икбал", "Имран Икбал"),
+    }
+
+    # The teacher's folder is left out and put back as one.
+    async with pg.session_scope() as session:
+        folder = await session.get(UploadFolder, folder_id)
+        inside = {c["name"]: c for c in (await drive_catalog.folder_contents(session, folder))["courses"]}
+        assert set(inside) == {
+            "Биркенова Куляш Амангельдовна",
+            "Имран Икбал",
+            "Мауленова Есенкул Мусабековна",
+            "Базы данных",
+        }
+        assert len(inside["Имран Икбал"]["files"]) == 3
+        drive_id = inside["Имран Икбал"]["drive_id"]
+    for excluded, hidden in ((True, 3), (False, 0)):
+        async with pg.session_scope() as session:
+            folder = await session.get(UploadFolder, folder_id)
+            await drive_catalog.set_excluded(session, folder, drive_id, "Имран Икбал", excluded)
+        assert sum(s.drive_missing_at is not None for _, s in (await rows()).values()) == hidden

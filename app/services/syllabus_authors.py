@@ -87,7 +87,9 @@ async def _link(
         return None  # chosen by an administrator, or the uploader of a syllabus uploaded in the app
     domain = get_settings().google_allowed_domain or DOMAIN
     decision = decide(found, people, syllabus.professor_id, domain)
-    syllabus.authors = {"names": found.names, "emails": found.emails}
+    # "folder": the teacher whose Drive folder holds the file (services/drive_catalog.py); only shown, never matched.
+    folder = {k: v for k, v in (syllabus.authors or {}).items() if k == "folder"}
+    syllabus.authors = {"names": found.names, "emails": found.emails, **folder}
     syllabus.author_match = decision.status
     syllabus.professor_id = decision.user_id
     return decision.status or "names nobody"
