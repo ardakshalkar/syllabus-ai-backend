@@ -260,6 +260,7 @@ def apply_filters(query: sa.Select, f: SyllabusFilters, principal: Principal) ->
                 Course.name.ilike(like),
                 Course.discipline.ilike(like),
                 User.name.ilike(like),
+                Syllabus.authors["folder"].astext.ilike(like),
                 Program.name.ilike(like),
             )
         )
@@ -324,7 +325,7 @@ def row_to_dict(row: sa.Row, programs: list[program_links.KnownProgram] | None =
         "school_id": row.school_id,
         "school_name": row.school_name,
         "professor_id": s.professor_id,
-        "professor_name": row.professor_name,
+        "professor_name": row.professor_name or (s.authors or {}).get("folder"),
         "language": s.language,
         "semester": s.semester,
         "current_version": s.current_version,

@@ -7,6 +7,8 @@ are discipline folders, and in them the syllabus files (.docx, .pdf, Google Docs
         Алгоритмизация и программирование/
             Силлабус_Алгоритмизация.docx  ← one syllabus
 
+Some Schools keep a folder per teacher instead ("Имран Икбал/"): the course is then named by the file.
+
 `sync_folder` reads that tree's metadata only (id, name, Drive's revision number) and keeps a catalog of it:
 a course "<discipline> · <file name>" per file, its syllabus for the semester, and one version per Drive
 revision. The files themselves are never stored: a check reads the file from Drive when it runs
@@ -23,6 +25,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
@@ -32,6 +35,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.authors import fold, folder_person
 from app.db.pg import session_scope
 from app.enums import AiStatus, ApprovalStage, VersionSource
 from app.models import (
@@ -44,6 +48,7 @@ from app.models import (
     Syllabus,
     SyllabusVersion,
     UploadFolder,
+    User,
 )
 from app.services.syllabi import external_models
 from app.storage import cache, drive_config
@@ -161,7 +166,7 @@ def classify_folder_role(name: str) -> FolderRole:
         return FolderRole.PROGRAM
     if _LANGUAGE_PATTERN.search(trimmed):
         return FolderRole.LANGUAGE
-    if _TEACHER_INITIALS.search(trimmed):
+    if _TEACHER_INITIALS.search(trimmed) or folder_person(trimmed)[1]:
         return FolderRole.TEACHER
     return FolderRole.DISCIPLINE
 
@@ -169,12 +174,17 @@ def classify_folder_role(name: str) -> FolderRole:
 _TRAILING_TAGS = re.compile(
     r"[\s_\-–—]+("
     r"20\d\d[-–/]\d\d\d\d|20\d\d|осень|весна|күз|көктем|fall|spring|autumn|семестр\s*\d|\d\s*семестр|"
-    r"каз[а-яёa-z]*|рус[а-яёa-z]*|англ[а-яёa-z]*|eng[a-z]*|kz|ru|en|qaz|"
+    r"2425|2526|2627|2728|final|"
+    r"(?P<language>каз(?:а[хк](?:ск[а-яё]*|ша)?)?|рус(?:ск[а-яё]*)?|англ(?:ийск[а-яё]*)?|eng(?:lish)?)|kz|ru|en|qaz|"
     r"v\d+|\d+[-_]?версия|"
     r"[А-ЯЁA-Z][а-яёa-z]+(\s+[А-ЯЁA-Z]\.\s*[А-ЯЁA-Z]\.?|\.[А-ЯЁA-Z]\.[А-ЯЁA-Z]\.?)"
     r")[\s_\-–—]*$",
     re.IGNORECASE,
 )
+
+
+# What is left of a language course's name when its language is taken for a tag: "А1 английский", "Business English".
+_LANGUAGE_COURSE = re.compile(r"(?:^|\s)(?:[A-CАВС][12]|\w+[ыио]й|business|academic|\w+al)$", re.IGNORECASE)
 
 
 def extract_discipline_from_filename(filename: str) -> str:
@@ -196,12 +206,13 @@ def extract_discipline_from_filename(filename: str) -> str:
     cleaned = re.sub(
         r"^(силлабус[а-яёa-z]*|syllabus[a-z]*|силабус[а-яёa-z]*)\s+", "", cleaned, flags=re.IGNORECASE
     )
+    cleaned = cleaned.replace("_", " ")
     # 3. Repeatedly strip trailing semester, language, and version tags
-    while True:
-        stripped = _TRAILING_TAGS.sub("", cleaned)
-        if stripped == cleaned:
+    while tag := _TRAILING_TAGS.search(cleaned):
+        rest = cleaned[: tag.start()].rstrip(" ,.;:-–—")
+        if tag["language"] and _LANGUAGE_COURSE.search(rest):
             break
-        cleaned = stripped
+        cleaned = rest
 
     cleaned = re.sub(r"^[\W_]+|[\W_]+$", "", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -210,8 +221,36 @@ def extract_discipline_from_filename(filename: str) -> str:
     return nfc(stem)
 
 
-def resolve_file_location(entry: DriveEntry, chain: list[DriveEntry]) -> tuple[str, str, str | None]:
-    """Resolves (discipline, course_id, program_folder) for a file given its ancestor folder chain."""
+def teacher_folders(folders: dict[str, tuple[str, str | None]], people: Iterable[str] = ()) -> set[str]:
+    """The ids of the folders (id -> name, parent id) named after a teacher. Initials or a patronymic settle it.
+    Two plain words ("Имран Икбал") could be a course: they are a teacher when they name someone in `people`, or
+    lie beside a teacher's folder."""
+    known = [k for k in (frozenset(fold(p)) for p in people) if len(k) > 1]
+    teachers: set[str] = set()
+    maybe: list[str] = []
+    for fid, (name, _) in folders.items():
+        role = classify_folder_role(name)
+        if role == FolderRole.TEACHER:
+            teachers.add(fid)
+        elif role == FolderRole.DISCIPLINE and (person := folder_person(name)[0]):
+            words = frozenset(fold(person))
+            if len(words) > 1 and any(words <= k or k <= words for k in known):
+                teachers.add(fid)
+            else:
+                maybe.append(fid)
+    beside = {folders[fid][1] for fid in teachers}
+    return teachers | {fid for fid in maybe if folders[fid][1] in beside}
+
+
+def _names_a_course(text: str) -> bool:
+    return len(text) > 2 and not is_wrapper_folder(text) and not _LANGUAGE_PATTERN.search(text)
+
+
+def resolve_file_location(
+    entry: DriveEntry, chain: list[DriveEntry], teachers: set[str] | frozenset[str] = frozenset()
+) -> tuple[str, str, str | None]:
+    """Resolves (discipline, course_id, program_folder) for a file given its ancestor folder chain.
+    `teachers`: the ids of the folders named after a teacher (teacher_folders)."""
     effective_chain = list(chain)
     while effective_chain and is_wrapper_folder(effective_chain[0].name):
         effective_chain.pop(0)
@@ -229,11 +268,20 @@ def resolve_file_location(entry: DriveEntry, chain: list[DriveEntry]) -> tuple[s
     idx = len(effective_chain) - 1
     while idx >= 0:
         folder = effective_chain[idx]
-        role = classify_folder_role(folder.name)
+        role = FolderRole.TEACHER if folder.id in teachers else classify_folder_role(folder.name)
         if role in (FolderRole.LANGUAGE, FolderRole.YEAR, FolderRole.TEACHER, FolderRole.WRAPPER):
             idx -= 1
         else:
             break
+
+    if idx < 0 or classify_folder_role(effective_chain[idx].name) != FolderRole.DISCIPLINE:
+        # A teacher's folder written with a full name stays the unit a School includes or leaves out.
+        for folder in reversed(effective_chain):
+            if folder.id in teachers and not _TEACHER_INITIALS.search(folder.name.strip()):
+                discipline = extract_discipline_from_filename(entry.name)
+                if not _names_a_course(discipline):  # "Силлабус.docx" says less than the folder
+                    discipline = folder.name
+                return discipline, folder.id, program_folder
 
     if idx >= 0:
         candidate = effective_chain[idx]
@@ -287,6 +335,7 @@ class FoundFile:
     # Drive id of the course folder it sits under, so excluding that folder excludes it.
     course_id: str = ""
     program_folder: str | None = None
+    teacher: str | None = None  # whose folder it is in, when the School keeps a folder per teacher
 
     @property
     def course_name(self) -> str:
@@ -321,6 +370,7 @@ class Listing:
                     "path": f.path,
                     "course_id": f.course_id,
                     "program_folder": f.program_folder,
+                    "teacher": f.teacher,
                     "id": f.entry.id,
                     "name": f.entry.name,
                     "content_type": f.entry.content_type,
@@ -354,6 +404,7 @@ class Listing:
                     ),
                     f.get("course_id", ""),
                     f.get("program_folder"),
+                    f.get("teacher"),
                 )
                 for f in data.get("found", [])
             ],
@@ -364,9 +415,9 @@ class Listing:
         return [f for f in self.found if f.entry.id not in excluded and f.course_id not in excluded]
 
 
-def list_folder_tree(client: DriveClient, root_id: str) -> Listing:
+def list_folder_tree(client: DriveClient, root_id: str, people: Iterable[str] = ()) -> Listing:
     """Blocking. Adaptively finds every syllabus file below root_id across diverse school layouts,
-    what was skipped and why."""
+    what was skipped and why. `people`: names that tell a teacher's folder from a course's."""
     found: list[FoundFile] = []
     skipped: list[dict[str, str]] = []
     folder_info: dict[str, tuple[str, str | None, str, list[DriveEntry]]] = {}
@@ -420,6 +471,7 @@ def list_folder_tree(client: DriveClient, root_id: str) -> Listing:
 
         current_level_folders = next_level_folders
 
+    teachers = teacher_folders({fid: (info[0], info[1]) for fid, info in folder_info.items()}, people)
     courses_map: dict[str, str] = {}
     seen_file_ids: set[str] = set()
 
@@ -442,7 +494,8 @@ def list_folder_tree(client: DriveClient, root_id: str) -> Listing:
             )
             continue
 
-        discipline, course_id, program_folder = resolve_file_location(entry, chain)
+        discipline, course_id, program_folder = resolve_file_location(entry, chain, teachers)
+        teacher = next((nfc(f.name.strip()) for f in reversed(chain) if f.id in teachers), None)
         found.append(
             FoundFile(
                 discipline=discipline,
@@ -450,14 +503,21 @@ def list_folder_tree(client: DriveClient, root_id: str) -> Listing:
                 entry=entry,
                 course_id=course_id,
                 program_folder=program_folder,
+                teacher=teacher,
             )
         )
-        course_key = course_id or discipline
-        courses_map[course_key] = discipline
+        # A teacher's folder holds several courses: it is listed under its own name.
+        courses_map[course_id or discipline] = (
+            folder_info[course_id][0] if course_id in teachers else discipline
+        )
 
     parent_ids = {entry_tuple[1] for entry_tuple in folder_info.values() if entry_tuple[1]}
     for fid, (fname, fparent, fpath, fchain) in folder_info.items():
-        if fid not in parent_ids and classify_folder_role(fname) == FolderRole.DISCIPLINE:
+        if (
+            fid not in parent_ids
+            and fid not in teachers
+            and classify_folder_role(fname) == FolderRole.DISCIPLINE
+        ):
             if fid not in courses_map:
                 courses_map[fid] = fname
 
@@ -475,11 +535,16 @@ async def folder_listing(folder_id: uuid.UUID, *, max_age_s: float | None) -> tu
         if not folder.drive_folder_id:
             raise ValueError("No Google Drive folder is set for this School and semester")
         root, saved, listed_at = folder.drive_folder_id, folder.listing, folder.listed_at
+        people = set(await session.scalars(sa.select(User.name).where(User.is_active)))
+        for authors in await session.scalars(
+            sa.select(Syllabus.authors).where(Syllabus.author_match.is_not(None))
+        ):
+            people.update((authors or {}).get("names", []))
     now = datetime.now(UTC)
     if saved and listed_at and (max_age_s is None or (now - listed_at).total_seconds() <= max_age_s):
         return Listing.from_json(saved), listed_at
     await drive_config.refresh()
-    listing = await asyncio.to_thread(list_folder_tree, get_drive(), root)
+    listing = await asyncio.to_thread(list_folder_tree, get_drive(), root, people)
     async with session_scope() as session:
         folder = await session.get(UploadFolder, folder_id)
         if folder is not None:
@@ -556,7 +621,12 @@ async def set_excluded(
     # The syllabi this file, or this course folder, brought in.
     from_file = sa.select(SyllabusVersion.syllabus_id).where(SyllabusVersion.drive_file_id == drive_id)
     match: sa.ColumnElement[bool] = Syllabus.id.in_(from_file)
-    if name:
+    # A teacher's folder holds courses of other names, so its files are taken from the listing.
+    inside = [f["id"] for f in (folder.listing or {}).get("found", []) if f.get("course_id") == drive_id]
+    if inside:
+        in_folder = sa.select(SyllabusVersion.syllabus_id).where(SyllabusVersion.drive_file_id.in_(inside))
+        match = Syllabus.id.in_(in_folder)
+    elif name:
         in_course = sa.select(Course.id).where(Course.discipline == nfc(name.strip())[:200])
         match = sa.or_(match, Syllabus.course_id.in_(in_course))
     for syllabus in await session.scalars(
@@ -667,6 +737,18 @@ async def _apply(
             )
             session.add(syllabus)
             await session.flush()
+        if (syllabus.authors or {}).get("folder") != f.teacher:
+            # Shown until the syllabus is linked to an account; a folder's name never links it to one.
+            # Not a change of the syllabus: updated_at stays.
+            authors = {k: v for k, v in (syllabus.authors or {}).items() if k != "folder"}
+            if f.teacher:
+                authors["folder"] = f.teacher
+            await session.execute(
+                sa.update(Syllabus)
+                .where(Syllabus.id == syllabus.id)
+                .values(authors=authors or sa.null(), updated_at=Syllabus.updated_at)
+                .execution_options(synchronize_session=False)
+            )
         syllabus.drive_missing_at = None
         latest = await _latest_drive_version(session, syllabus.id, f.entry.id)
         if latest is not None and latest.drive_version == f.entry.version:
