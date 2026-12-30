@@ -181,6 +181,33 @@ async def test_drafts_wait_for_a_school_administrator_and_schools_stay_apart(ref
     assert advisor_only.status_code == 422
 
 
+async def test_kok_reads_plans_but_cannot_change_them(ref, client_for):
+    provost = client_for(ref["users"]["provost"])
+    new = {"program_code": "6B06106", "intake_year": 2025, "courses": [_course("A 1", "Algebra")]}
+    active = (await provost.post("/study-plans", json=new)).json()
+    draft = (await provost.post("/study-plans", json={**new, "status": "draft"})).json()
+    assert active["can_edit"] is True
+
+    kok = client_for(ref["users"]["kok"])
+    assert [p["can_edit"] for p in (await kok.get("/study-plans")).json()] == [False, False]
+    url = f"/study-plans/{active['id']}"
+    assert (await kok.get(url)).json()["can_edit"] is False
+    assert (await kok.get(f"{url}/events")).status_code == 200
+    refused = [
+        await kok.post("/study-plans", json=new),
+        await kok.post("/study-plans/import", json=_export()),
+        await kok.post("/study-plans/import?dry_run=true", json=_export()),
+        await kok.patch(url, json={"note": "x"}),
+        await kok.put(f"{url}/courses", json=[]),
+        await kok.post(f"{url}/archive"),
+        await kok.post(f"/study-plans/{draft['id']}/activate"),
+        await kok.delete(f"/study-plans/{draft['id']}"),
+    ]
+    assert [r.status_code for r in refused] == [403] * len(refused)
+    assert (await provost.get(url)).json() == active  # nothing changed
+    assert len((await provost.get("/study-plans")).json()) == 2
+
+
 async def test_a_missing_program_name_comes_from_the_other_plans_or_the_catalog(ref, client_for):
     await _program(ref, "6B05201", "economics")
     plans = []

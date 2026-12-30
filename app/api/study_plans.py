@@ -1,7 +1,8 @@
 """Learning plans (учебные планы): who may read, who may write, import, and matching a syllabus to a plan course.
 
-Anyone signed in may read plans. Writing needs the Provost Office, KOK, an administrator, or the School
+Anyone signed in may read plans. Writing needs the Provost Office, an administrator, or the School
 administrator of the plan's program (a plan of a program we do not have is the Provost Office's to change).
+KOK reads plans and does not change them, although it manages every School elsewhere (auth/rbac.py).
 """
 
 import uuid
@@ -48,6 +49,13 @@ from app.services.program_import import normalize_code
 router = APIRouter(tags=["study plans"])
 
 
+def _can_write(principal: Principal, school_id: uuid.UUID | None) -> bool:
+    """May change a plan of this School's program. Narrower than manages_school, which also lets KOK in."""
+    if principal.has(Role.admin, Role.provost):
+        return True
+    return principal.has(Role.school_admin) and school_id is not None and school_id in principal.school_ids
+
+
 async def _school_ids(session, plans: list[StudyPlan]) -> dict[uuid.UUID, uuid.UUID]:
     ids = {p.program_id for p in plans if p.program_id}
     if not ids:
@@ -73,7 +81,7 @@ def _summary(
             "program_name": names.of(plan),
             "matched_courses": matched_courses or [],
             "course_count": len(plan.courses),
-            "can_edit": manages_school(principal, schools.get(plan.program_id)),
+            "can_edit": _can_write(principal, schools.get(plan.program_id)),
         }
     )
     return data.model_dump()
@@ -100,15 +108,15 @@ async def _plan(session, plan_id: uuid.UUID) -> StudyPlan:
 
 async def _ensure_can_edit(session, principal: Principal, plan: StudyPlan) -> None:
     schools = await _school_ids(session, [plan])
-    if not manages_school(principal, schools.get(plan.program_id)):
+    if not _can_write(principal, schools.get(plan.program_id)):
         raise forbidden(
-            "Only the Provost Office, KOK, or the School administrator of this program can change a plan"
+            "Only the Provost Office or the School administrator of this program can change a plan"
         )
 
 
-def _university_wide(principal: Principal) -> None:
-    if not principal.university_wide:
-        raise forbidden("Only the Provost Office, KOK, or an administrator can do this")
+def _ensure_can_import(principal: Principal) -> None:
+    if not principal.has(Role.admin, Role.provost):
+        raise forbidden("Only the Provost Office or an administrator can import plans")
 
 
 def _touch(plan: StudyPlan) -> None:
@@ -299,7 +307,7 @@ async def plan_events(plan_id: uuid.UUID, _: CurrentUser, session: DbSession):
 @router.post("/study-plans/import", response_model=ImportReport)
 async def import_plans(body: dict, principal: CurrentUser, session: DbSession, dry_run: bool = False):
     """Load the advisor's export file (scripts/export_study_plans.py). Idempotent; `dry_run` only counts."""
-    _university_wide(principal)
+    _ensure_can_import(principal)
     if not isinstance(body.get("plans"), list):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, 'Expected {"plans": [...]} as in the export file'
@@ -331,10 +339,8 @@ async def create_plan(body: PlanIn, principal: CurrentUser, session: DbSession):
         if program_id
         else None
     )
-    if not manages_school(principal, school_id):
-        raise forbidden(
-            "Only the Provost Office, KOK, or the School administrator of this program can add a plan"
-        )
+    if not _can_write(principal, school_id):
+        raise forbidden("Only the Provost Office or the School administrator of this program can add a plan")
     plan = StudyPlan(
         program_code=code,
         program_id=program_id,
