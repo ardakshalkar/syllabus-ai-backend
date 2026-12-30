@@ -8,14 +8,25 @@ from app.enums import AiStatus, ApprovalStage, CheckKind, RunStatus, Severity, T
 from app.schemas.common import Schema
 
 
+class SyllabusProgram(Schema):
+    id: uuid.UUID
+    code: str | None
+    name: str
+
+
 class SyllabusOut(Schema):
     id: uuid.UUID
     course_id: uuid.UUID
     course_name: str
     course_slug: str
     course_lead_id: uuid.UUID | None = Field(description="None for a course read from Google Drive")
-    program_id: uuid.UUID
+    program_id: uuid.UUID = Field(
+        description="where the course is filed; for one read from Google Drive, its School's placeholder"
+    )
     program_name: str
+    programs: list[SyllabusProgram] = Field(
+        default_factory=list, description="the programs it is known to belong to; empty: not known"
+    )
     school_id: uuid.UUID
     school_name: str
     professor_id: uuid.UUID | None

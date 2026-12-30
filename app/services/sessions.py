@@ -30,7 +30,7 @@ from app.models import (
     SyllabusVersion,
     UploadFolder,
 )
-from app.services import check_mode, run_live
+from app.services import check_mode, program_links, run_live
 from app.services.checks import create_run, refresh_ai_status
 from app.services.notifications import notify, users_with_role
 from app.services.syllabus_counts import counted
@@ -190,7 +190,11 @@ async def _resolve_versions(session: AsyncSession, cs: CheckSession) -> list[tup
     if cs.scope_type == SessionScope.school:
         query = query.where(Program.school_id == cs.scope_ref)
     elif cs.scope_type == SessionScope.program:
-        query = query.where(Program.id == cs.scope_ref)
+        # Its School's courses only: whoever starts the check answers for that School, not for another one's.
+        own_school = sa.select(Program.school_id).where(Program.id == cs.scope_ref).scalar_subquery()
+        query = query.where(
+            await program_links.in_program(session, cs.scope_ref), Program.school_id == own_school
+        )
     elif cs.scope_type == SessionScope.folder:
         query = query.where(SyllabusVersion.folder_id == cs.scope_ref)
     return [(r[0], r[1]) for r in (await session.execute(query)).all()]

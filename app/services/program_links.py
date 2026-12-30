@@ -22,8 +22,9 @@ import difflib
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +38,14 @@ _NOISE = re.compile(
     r"\((?:[^)]*)\)|\bbloomberg\b|\bsyllabus\w*|\bсиллабус\w*|\bсилабус\w*|\.docx?\b|\.pdf\b|\b20\d\d(?:-20\d\d)?\b"
 )
 FUZZY = 0.85
+
+
+class KnownProgram(NamedTuple):
+    """A program as a list shows it, without the outcomes and courses that load with the whole one."""
+
+    id: uuid.UUID
+    code: str | None
+    name: str
 
 
 def normalize_name(text: str | None) -> str:
@@ -236,6 +245,71 @@ async def links(session: AsyncSession, course_id: uuid.UUID) -> dict[LinkSource,
     return out
 
 
+def settle[P: (Program, KnownProgram)](
+    found: Mapping[LinkSource, list[P]],
+) -> tuple[ProgramBasis, list[P]] | None:
+    """The programs of the most trusted source that names any (see the top of this file); None: nothing does."""
+    for source in (LinkSource.manual, LinkSource.declared):
+        if found.get(source):
+            return ProgramBasis(source.value), found[source]
+    # Plans are loaded for some programs only, so a plan never overrides a folder or a name: it narrows them to
+    # the programs both give (then the plan is the basis), and stands alone only when they find nothing.
+    in_plans = found.get(LinkSource.plan, [])
+    plan_ids = {p.id for p in in_plans}
+    for source in (LinkSource.folder, LinkSource.name):
+        if programs := found.get(source):
+            shared = [p for p in programs if p.id in plan_ids]
+            if shared and len(shared) < len(programs):
+                return ProgramBasis.plan, shared
+            return ProgramBasis(source.value), programs
+    return (ProgramBasis.plan, in_plans) if in_plans else None
+
+
+async def known_programs(
+    session: AsyncSession, course_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, list[KnownProgram]]:
+    """Per course, the programs it is known to belong to: those a check compares it with, and the real program it is
+    filed under. A course nothing ties to a program is absent: its School's placeholder program is not one."""
+    ids = list(set(course_ids))
+    if not ids:
+        return {}
+    found: dict[uuid.UUID, dict[LinkSource, list[KnownProgram]]] = defaultdict(lambda: defaultdict(list))
+    for course_id, source, *program in (
+        await session.execute(
+            sa.select(CourseProgram.course_id, CourseProgram.source, Program.id, Program.code, Program.name)
+            .join(Program, Program.id == CourseProgram.program_id)
+            .where(CourseProgram.course_id.in_(ids))
+            .order_by(Program.code)
+        )
+    ).tuples():
+        found[course_id][LinkSource(source)].append(KnownProgram(*program))
+    out: dict[uuid.UUID, list[KnownProgram]] = {}
+    for course_id, sources in found.items():
+        if settled := settle(sources):
+            out[course_id] = list(settled[1])
+    for course_id, *program in (
+        await session.execute(
+            sa.select(Course.id, Program.id, Program.code, Program.name)
+            .join(Program, Program.id == Course.program_id)
+            .where(Course.id.in_(ids), Program.code.is_not(None))
+        )
+    ).tuples():
+        own = KnownProgram(*program)
+        if own not in out.setdefault(course_id, []):
+            out[course_id].insert(0, own)
+    return out
+
+
+async def in_program(session: AsyncSession, program_id: uuid.UUID) -> sa.ColumnElement[bool]:
+    """The condition on Course for the courses of a program, by the same rule as known_programs."""
+    linked = await session.scalars(
+        sa.select(CourseProgram.course_id).where(CourseProgram.program_id == program_id).distinct()
+    )
+    known = await known_programs(session, linked)
+    ids = [course_id for course_id, programs in known.items() if any(p.id == program_id for p in programs)]
+    return sa.or_(Course.program_id == program_id, Course.id.in_(ids))
+
+
 async def school_programs(session: AsyncSession, school_id: uuid.UUID) -> list[Program]:
     return list(
         await session.scalars(
@@ -263,21 +337,8 @@ async def candidates(session: AsyncSession, course: Course, *, text: str | None 
             if ids
             else []
         )
-    for source in (LinkSource.manual, LinkSource.declared):
-        if found.get(source):
-            return Candidates(ProgramBasis(source.value), found[source])
-    # Plans are loaded for some programs only, so a plan never overrides a folder or a name: it narrows them to
-    # the programs both give (then the plan is the basis), and stands alone only when they find nothing.
-    in_plans = found.get(LinkSource.plan, [])
-    plan_ids = {p.id for p in in_plans}
-    for source in (LinkSource.folder, LinkSource.name):
-        if programs := found.get(source):
-            shared = [p for p in programs if p.id in plan_ids]
-            if shared and len(shared) < len(programs):
-                return Candidates(ProgramBasis.plan, shared)
-            return Candidates(ProgramBasis(source.value), programs)
-    if in_plans:
-        return Candidates(ProgramBasis.plan, in_plans)
+    if settled := settle(found):
+        return Candidates(*settled)
     school_id = await session.scalar(sa.select(Program.school_id).where(Program.id == course.program_id))
     pool = await school_programs(session, school_id) if school_id else []
     return Candidates(ProgramBasis.school if pool else None, pool)
