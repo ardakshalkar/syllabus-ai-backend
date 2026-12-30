@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import sqlalchemy as sa
+
 from app.db import pg
 from app.enums import AiStatus, Role, SessionScope, VersionSource
 from app.models import (
@@ -279,3 +281,50 @@ async def test_a_file_left_out_does_not_keep_the_other_one_waiting(ref, client_f
     assert (await admin.put(url, json={"excluded": False})).status_code == 200
     assert await states() == {"civil-old": "pending", "civil-new": "active"}
     assert (await civil_law())[0] == "multiple"
+
+
+async def test_a_program_finds_its_syllabi_read_from_drive(ref, client_for):
+    """They are filed under the School's placeholder program; which programs they are for is told by their links."""
+    ids = await _setup(ref)
+    digital = ref["schools"]["digital"]
+    async with pg.session_scope() as session:
+        other = Program(
+            slug="law-2", code="6B03102", name="Tax", school_id=digital.id, degree_level="Bachelor"
+        )
+        session.add(other)
+        await session.flush()
+        tax = await session.get(Syllabus, ids["tax"])
+        # The School moved Tax law to the other program: its word wins over the folder.
+        session.add(CourseProgram(course_id=tax.course_id, program_id=other.id, source=LinkSource.manual))
+        stray = await session.get(Syllabus, ids["stray"])
+        await session.execute(sa.delete(CourseProgram).where(CourseProgram.course_id == stray.course_id))
+        other_id = other.id
+
+    async def check_takes(program_id) -> int:
+        async with pg.session_scope() as session:
+            probe = CheckSession(
+                scope_type=SessionScope.program,
+                scope_ref=program_id,
+                semester=SEMESTER,
+                only_unchecked=False,
+                only_checked=False,
+            )
+            return len(await sessions._resolve_versions(session, probe))
+
+    for who in ("provost", "admin.digital"):
+        client = client_for(ref["users"][who])
+        params = {"semester": SEMESTER}
+        law = (await client.get("/syllabi", params={**params, "program_id": str(ids["program"])})).json()
+        assert {s["id"] for s in law["items"]} == {str(ids["civil-old"]), str(ids["civil-new"])}
+        moved = (await client.get("/syllabi", params={**params, "program_id": str(other_id)})).json()
+        assert [s["id"] for s in moved["items"]] == [str(ids["tax"])] and moved["total"] == 1
+
+        rows = {s["id"]: s for s in (await client.get("/syllabi", params=params)).json()["items"]}
+        codes = {k: [p["code"] for p in rows[str(ids[k])]["programs"]] for k in ("civil-new", "tax", "stray")}
+        assert codes == {"civil-new": ["6B03101"], "tax": ["6B03102"], "stray": []}
+        detail = (await client.get(f"/syllabi/{ids['tax']}")).json()
+        assert [p["code"] for p in detail["programs"]] == ["6B03102"]
+
+    # A check of the program takes what the list shows.
+    assert await check_takes(ids["program"]) == 2
+    assert await check_takes(other_id) == 1

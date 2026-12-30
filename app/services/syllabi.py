@@ -22,6 +22,7 @@ from app.models import (
     UploadFolder,
     User,
 )
+from app.services import program_links
 from app.services.syllabus_counts import counted
 from app.storage import files
 
@@ -244,8 +245,6 @@ def apply_filters(query: sa.Select, f: SyllabusFilters, principal: Principal) ->
         query = query.where(Syllabus.semester == f.semester)
     if f.school_id:
         query = query.where(School.id == f.school_id)
-    if f.program_id:
-        query = query.where(Program.id == f.program_id)
     if f.course_id:
         query = query.where(Course.id == f.course_id)
     if f.ai_status:
@@ -311,7 +310,7 @@ async def external_models(session: AsyncSession, syllabus_ids: list[uuid.UUID]) 
     return {sid: name for sid, name in found.items() if name}
 
 
-def row_to_dict(row: sa.Row) -> dict:
+def row_to_dict(row: sa.Row, programs: list[program_links.KnownProgram] | None = None) -> dict:
     s: Syllabus = row[0]
     return {
         "id": s.id,
@@ -321,6 +320,7 @@ def row_to_dict(row: sa.Row) -> dict:
         "course_lead_id": row.lead_id,
         "program_id": row.program_id,
         "program_name": row.program_name,
+        "programs": [p._asdict() for p in programs or []],
         "school_id": row.school_id,
         "school_name": row.school_name,
         "professor_id": s.professor_id,
@@ -361,11 +361,14 @@ async def list_syllabi(
     session: AsyncSession, principal: Principal, f: SyllabusFilters, *, limit: int, offset: int
 ) -> tuple[list[dict], int]:
     query = apply_filters(syllabus_rows_query(principal), f, principal)
+    if f.program_id:
+        query = query.where(await program_links.in_program(session, f.program_id))
     total = await session.scalar(sa.select(sa.func.count()).select_from(query.subquery())) or 0
     rows = (
         await session.execute(query.order_by(Syllabus.updated_at.desc()).limit(limit).offset(offset))
     ).all()
-    return [row_to_dict(r) for r in rows], total
+    known = await program_links.known_programs(session, [r[0].course_id for r in rows])
+    return [row_to_dict(r, known.get(r[0].course_id)) for r in rows], total
 
 
 async def syllabus_detail(session: AsyncSession, principal: Principal, syllabus_id: uuid.UUID) -> dict:
@@ -382,4 +385,5 @@ async def syllabus_detail(session: AsyncSession, principal: Principal, syllabus_
             row = (await session.execute(query)).one_or_none()
     if row is None:
         raise not_found("Syllabus")
-    return row_to_dict(row)
+    course_id = row[0].course_id
+    return row_to_dict(row, (await program_links.known_programs(session, [course_id])).get(course_id))
