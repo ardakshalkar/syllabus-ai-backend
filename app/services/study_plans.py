@@ -313,21 +313,37 @@ def _course(row: dict[str, Any], position: int) -> StudyPlanCourse:
     )
 
 
+def _row(c: StudyPlanCourse | dict[str, Any]) -> tuple:
+    if isinstance(c, StudyPlanCourse):
+        return (c.code, c.title, c.credits, c.year, c.term, c.elective_group)
+    return (
+        c.get("code") or None,
+        c.get("title"),
+        c.get("credits"),
+        c.get("year"),
+        c.get("term"),
+        c.get("elective_group"),
+    )
+
+
+def _row_order(c: StudyPlanCourse | dict[str, Any]) -> tuple:
+    # Credits come as 5 from the file and as 5.0 from the database.
+    return tuple("" if v is None else f"{v:g}" if isinstance(v, int | float) else str(v) for v in _row(c))
+
+
 def _fingerprint(courses: list[StudyPlanCourse] | list[dict[str, Any]]) -> list[tuple]:
+    return [_row(c) for c in sorted(courses, key=_row_order)]
+
+
+def _known_as(courses: list[StudyPlanCourse] | list[dict[str, Any]]) -> list[tuple]:
+    """The Platonus codes and the names of every course, which `_fingerprint` leaves out."""
     rows = [
-        (c.code, c.title, c.credits, c.year, c.term, c.elective_group)
+        (_row_order(c), c.platonus_codes, c.names)
         if isinstance(c, StudyPlanCourse)
-        else (
-            c.get("code") or None,
-            c.get("title"),
-            c.get("credits"),
-            c.get("year"),
-            c.get("term"),
-            c.get("elective_group"),
-        )
+        else (_row_order(c), c.get("platonus_codes"), c.get("names"))
         for c in courses
     ]
-    return sorted(rows, key=lambda r: tuple("" if v is None else str(v) for v in r))
+    return sorted((o, sorted(p or []), sorted((k, v) for k, v in (n or {}).items() if v)) for o, p, n in rows)
 
 
 async def log(
@@ -354,34 +370,103 @@ async def set_courses(session: AsyncSession, plan: StudyPlan, rows: list[dict[st
     await session.refresh(plan, ["courses"])
 
 
+def _add_name(names: dict[str, str], lang: str, name: str | None) -> None:
+    """One more name of a course in a language. A second one is kept as "ru-2": screens show "ru", and a syllabus
+    is matched by any of them."""
+    if not name or name in names.values():
+        return
+    key, n = lang, 1
+    while names.get(key):
+        n += 1
+        key = f"{lang}-{n}"
+    names[key] = name
+
+
+def _combine(item: dict[str, Any], copies: list[dict[str, Any]]) -> dict[str, Any]:
+    """The plan with what its copies add: the Platonus codes and names of the same courses, and the program's name
+    when the plan has only the code for one."""
+    courses = [
+        {**c, "platonus_codes": list(c.get("platonus_codes") or []), "names": dict(c.get("names") or {})}
+        for c in item["courses"]
+    ]
+    for copy in copies:
+        pairs = zip(sorted(courses, key=_row_order), sorted(copy["courses"], key=_row_order), strict=True)
+        for mine, other in pairs:
+            mine["platonus_codes"] += [
+                c for c in other.get("platonus_codes") or [] if c not in mine["platonus_codes"]
+            ]
+            for lang, name in (other.get("names") or {}).items():
+                _add_name(mine["names"], lang, name)
+    code = normalize_code(item.get("program_code"))
+    named = [
+        n
+        for i in (item, *copies)
+        if (n := (i.get("program_name") or "").strip()) and normalize_code(n) != code
+    ]
+    return {**item, "courses": courses, "program_name": named[0] if named else item.get("program_name")}
+
+
+def _keep_first(plan: StudyPlan | None) -> int:
+    """Which of several copies stays: the one a person corrected, else the one in use, else any we have."""
+    if plan is None:
+        return 3
+    if plan.status == PlanStatus.active:
+        return 0 if plan.edited else 1
+    return 2
+
+
 async def import_export(
     session: AsyncSession, data: dict[str, Any], *, user_id: uuid.UUID | None = None, dry_run: bool = False
 ) -> dict[str, Any]:
     """Load the advisor's export (scripts/export_study_plans.py). Idempotent: a plan is found again by its Platonus
-    curriculum id, and left alone if it is unchanged or if someone edited it by hand since the last import."""
+    curriculum id, and left alone if it is unchanged or if someone edited it by hand since the last import.
+
+    Platonus keeps some curricula several times over. Plans of one program and year with the same courses are one
+    plan here: one is kept, with the codes and names of all, and copies loaded earlier are archived."""
     report: dict[str, Any] = {
         "created": 0,
         "updated": 0,
         "unchanged": 0,
+        "combined": 0,  # copies in the file that were not loaded as plans of their own
+        "archived_copies": [],  # copies loaded by an earlier import
         "skipped_edited": [],
         "dry_run": dry_run,
     }
+    groups: dict[tuple, dict[str, dict[str, Any]]] = defaultdict(dict)
     seen: set[str] = set()
     for i, item in enumerate(data.get("plans", [])):
         code = normalize_code(item.get("program_code"))
         if not code or not item.get("courses"):
             continue
+        year, variant = item.get("intake_year"), item.get("variant") or ""
         pid = item.get("platonus_curriculum_id")
-        key = (
-            f"platonus:{pid}"
-            if pid
-            else f"advisor:{code}:{item.get('intake_year')}:{item.get('variant') or ''}:{i}"
-        )
+        key = f"platonus:{pid}" if pid else f"advisor:{code}:{year}:{variant}:{i}"
         if key in seen:
             continue
         seen.add(key)
-        plan = await session.scalar(sa.select(StudyPlan).where(StudyPlan.external_key == key))
+        same = (code, year, variant, item.get("total_credits"), tuple(_fingerprint(item["courses"])))
+        groups[same][key] = item
+    loaded = await session.scalars(sa.select(StudyPlan).where(StudyPlan.external_key.in_(seen)))
+    known = {p.external_key: p for p in loaded.unique()}
+    for (code, *_), copies in groups.items():
+        key = min(copies, key=lambda k: _keep_first(known.get(k)))
+        others = [k for k in copies if k != key]
+        item = _combine(copies[key], [copies[k] for k in others]) if others else copies[key]
+        plan = known.get(key)
         label = f"{code} {item.get('intake_year') or ''} {item.get('variant') or ''}".strip()
+        report["combined"] += len(others)
+        for copy in (known[k] for k in others if k in known):
+            if copy.edited:
+                if copy.status == PlanStatus.active:
+                    report["skipped_edited"].append(label)
+                continue
+            if copy.status != PlanStatus.active:
+                continue
+            report["archived_copies"].append(label)
+            if not dry_run:
+                copy.status = PlanStatus.archived
+                copy.version += 1
+                await log(session, copy, user_id, "archive", f"a copy of {key}")
         if plan is None:
             report["created"] += 1
             if dry_run:
@@ -400,19 +485,26 @@ async def import_export(
                 item.get("program_name"),
                 item.get("intake_year"),
             )
-            if same_details and _fingerprint(plan.courses) == _fingerprint(item["courses"]):
+            if (
+                same_details
+                and plan.status == PlanStatus.active
+                and _fingerprint(plan.courses) == _fingerprint(item["courses"])
+                and (not others or _known_as(plan.courses) == _known_as(item["courses"]))
+            ):
                 report["unchanged"] += 1
                 continue
             report["updated"] += 1
             if dry_run:
                 continue
             plan.version += 1
+            # A person's archiving marks the plan edited, so this one was archived as a copy and is one no longer.
+            plan.status = PlanStatus.active
         plan.program_id = await program_id_for(session, code)
         plan.program_name = item.get("program_name")
         plan.intake_year = item.get("intake_year")
         plan.variant = item.get("variant")
         plan.total_credits = item.get("total_credits")
-        plan.platonus_curriculum_id = pid
+        plan.platonus_curriculum_id = item.get("platonus_curriculum_id")
         plan.source_file = item.get("source_file")
         await set_courses(session, plan, item["courses"])
         await log(session, plan, user_id, "import", f"{len(plan.courses)} courses")
@@ -420,3 +512,24 @@ async def import_export(
         await session.flush()
     report["at"] = datetime.now(UTC).isoformat(timespec="seconds")
     return report
+
+
+async def active_twin(
+    session: AsyncSession,
+    code: str,
+    intake_year: int | None,
+    variant: str | None,
+    but: uuid.UUID | None = None,
+) -> bool:
+    """Whether the program already has an active plan for this intake year that this one would repeat. A plan that
+    names a variant of its own ("EXCHANGE") stands beside the others."""
+    query = sa.select(StudyPlan.variant).where(
+        StudyPlan.program_code == code,
+        StudyPlan.intake_year.is_not_distinct_from(intake_year),
+        StudyPlan.status == PlanStatus.active,
+    )
+    if but is not None:
+        query = query.where(StudyPlan.id != but)
+    mine = (variant or "").strip().casefold()
+    taken = [(v or "").strip().casefold() for v in await session.scalars(query)]
+    return bool(taken) and (not mine or mine in taken)

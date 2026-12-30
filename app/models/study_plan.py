@@ -65,7 +65,9 @@ class StudyPlanCourse(UUIDPk, Base):
     code: Mapped[str | None] = mapped_column(sa.String(40), index=True)  # the plan's own code: "OPAZ 1103"
     platonus_codes: Mapped[list | None] = mapped_column(sa.JSON)  # codes of the Platonus subjects it matches
     title: Mapped[str | None] = mapped_column(sa.Text)
-    names: Mapped[dict | None] = mapped_column(sa.JSON)  # {"ru": ..., "kk": ..., "en": ...}
+    names: Mapped[dict | None] = mapped_column(
+        sa.JSON
+    )  # {"ru", "kk", "en"}; "ru-2": another name, from a copy of the plan
     credits: Mapped[float | None] = mapped_column(sa.Float)
     year: Mapped[int | None] = mapped_column(sa.Integer)
     term: Mapped[int | None] = mapped_column(sa.Integer)
