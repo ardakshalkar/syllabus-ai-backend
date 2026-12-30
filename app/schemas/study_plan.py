@@ -85,6 +85,8 @@ class ImportReport(Schema):
     created: int
     updated: int
     unchanged: int
+    combined: int = 0  # copies in the file, loaded as one plan
+    archived_copies: list[str] = []  # copies an earlier import had loaded
     skipped_edited: list[str]
     dry_run: bool
 

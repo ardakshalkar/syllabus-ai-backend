@@ -350,8 +350,10 @@ async def _import_study_plans(path: str, dry_run: bool) -> None:
     head = "dry run, nothing saved: would create" if dry_run else "created"
     print(
         f"{head} {report['created']}, {'would update' if dry_run else 'updated'} {report['updated']}, "
-        f"unchanged {report['unchanged']}"
+        f"unchanged {report['unchanged']}, copies combined into one plan {report['combined']}"
     )
+    for label in report["archived_copies"]:
+        print(f"  {'would archive' if dry_run else 'archived'} a copy: {label}")
     for label in report["skipped_edited"]:
         print(f"  left alone (edited by hand): {label}")
 

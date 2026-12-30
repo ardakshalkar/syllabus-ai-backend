@@ -114,6 +114,15 @@ async def _ensure_can_edit(session, principal: Principal, plan: StudyPlan) -> No
         )
 
 
+async def _ensure_no_twin(session, plan: StudyPlan) -> None:
+    if await sp.active_twin(session, plan.program_code, plan.intake_year, plan.variant, plan.id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This program already has an active plan for this intake year. "
+            "Edit that one, archive it, or give this plan a variant of its own.",
+        )
+
+
 def _ensure_can_import(principal: Principal) -> None:
     if not principal.has(Role.admin, Role.provost):
         raise forbidden("Only the Provost Office or an administrator can import plans")
@@ -313,7 +322,7 @@ async def import_plans(body: dict, principal: CurrentUser, session: DbSession, d
             status.HTTP_422_UNPROCESSABLE_CONTENT, 'Expected {"plans": [...]} as in the export file'
         )
     report = await sp.import_export(session, body, user_id=principal.id, dry_run=dry_run)
-    if not dry_run and (report["created"] or report["updated"]):
+    if not dry_run and (report["created"] or report["updated"] or report["archived_copies"]):
         await sp.relink_courses(session)
     await session.commit()
     return report
@@ -352,6 +361,8 @@ async def create_plan(body: PlanIn, principal: CurrentUser, session: DbSession):
         status=body.status,
         source=body.source,
     )
+    if plan.status == PlanStatus.active:
+        await _ensure_no_twin(session, plan)
     await sp.set_courses(session, plan, [c.model_dump() for c in body.courses])
     await sp.log(session, plan, principal.id, "create", f"{len(plan.courses)} courses, {plan.status.value}")
     await _relink_if_active(session, plan)
@@ -365,8 +376,11 @@ async def patch_plan(plan_id: uuid.UUID, body: PlanPatch, principal: CurrentUser
     plan = await _plan(session, plan_id)
     await _ensure_can_edit(session, principal, plan)
     changes = body.model_dump(exclude_unset=True)
+    before = (plan.intake_year, plan.variant)
     for key, value in changes.items():
         setattr(plan, key, value)
+    if plan.status == PlanStatus.active and before != (plan.intake_year, plan.variant):
+        await _ensure_no_twin(session, plan)
     _touch(plan)
     await sp.log(session, plan, principal.id, "edit", ", ".join(changes) or "nothing")
     await session.commit()
@@ -410,6 +424,8 @@ async def _set_status(
     plan = await _plan(session, plan_id)
     await _ensure_can_edit(session, principal, plan)
     before = plan.status
+    if new == PlanStatus.active and before != new:
+        await _ensure_no_twin(session, plan)
     plan.status = new
     _touch(plan)
     await sp.log(session, plan, principal.id, action, "")

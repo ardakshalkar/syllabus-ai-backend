@@ -2,6 +2,8 @@
 
 import uuid
 
+import sqlalchemy as sa
+
 from app.db import pg
 from app.documents import ExtractedDocument
 from app.models import PlanStatus, Program, StudyPlan
@@ -220,7 +222,9 @@ async def test_a_missing_program_name_comes_from_the_other_plans_or_the_catalog(
             ("6B09999", None),
         ]
     ):
-        plans += _export(code, program_name=name, platonus_curriculum_id=2000 + n)["plans"]
+        plans += _export(code, program_name=name, platonus_curriculum_id=2000 + n, intake_year=2020 + n)[
+            "plans"
+        ]
     provost = client_for(ref["users"]["provost"])
     await provost.post("/study-plans/import", json={"plans": plans})
     listed = (await provost.get("/study-plans")).json()
@@ -231,6 +235,128 @@ async def test_a_missing_program_name_comes_from_the_other_plans_or_the_catalog(
         ("6B05201", "Program 6B05201"),
     ]
     assert len((await provost.get("/study-plans?q=jurisprudence")).json()) == 3
+
+
+def _copies():
+    """One curriculum kept twice in Platonus, each copy knowing something the other does not."""
+    first = _export(program_name="6B06106", platonus_curriculum_id=1)["plans"][0]
+    second = _export(platonus_curriculum_id=2)["plans"][0]
+    second["courses"].reverse()
+    law = next(c for c in second["courses"] if c["title"] == "Business law")
+    law["platonus_codes"], law["names"] = (
+        ["BL 9"],
+        {
+            "en": "Business law",
+            "kk": "Кәсіпкерлік құқық",
+            "ru": "Бизнес-право",
+        },
+    )
+    return first, second
+
+
+async def test_copies_in_the_file_are_loaded_as_one_plan(ref):
+    first, second = _copies()
+    different = _export(platonus_curriculum_id=3)["plans"][0]  # the same program and year, other courses
+    different["courses"][0]["title"] = "Tax law"
+    data = {"plans": [first, second, different]}
+    async with pg.session_scope() as session:
+        report = await _load(session, data)
+    assert (report["created"], report["combined"], report["archived_copies"]) == (2, 1, [])
+    async with pg.session_scope() as session:
+        again = await _load(session, data)
+        plans = list((await session.scalars(sa.select(StudyPlan))).unique())
+        index = await sp.PlanIndex.load(session)
+    assert (again["created"], again["updated"], again["unchanged"]) == (0, 0, 2)
+    assert sorted(p.external_key for p in plans) == ["platonus:1", "platonus:3"]
+    kept = next(p for p in plans if p.external_key == "platonus:1")
+    assert kept.program_name == "Test program" and len(kept.courses) == 2
+    # The codes and names of both copies find the course.
+    assert {m.plan.id for code in ("PP 3231", "BL 9") for m in index.match(code=code)} >= {kept.id}
+    assert [m.plan.id for m in index.match(code="BL 9")] == [kept.id]
+    for name in ("Кәсіпкерлік құқық", "Бизнес-право", "Предпринимательское право"):
+        assert kept.id in {m.plan.id for m in index.match(title=name)}
+    law = next(c for c in kept.courses if c.title == "Business law")
+    assert law.names["ru"] == "Предпринимательское право" and law.names["ru-2"] == "Бизнес-право"
+
+
+async def _load_apart(first, second):
+    """As imports before copies were combined left them: two active plans."""
+    async with pg.session_scope() as session:
+        await _load(session, {"plans": [first]})
+    async with pg.session_scope() as session:
+        await _load(session, {"plans": [second]})
+
+
+async def _statuses():
+    async with pg.session_scope() as session:
+        rows = await session.execute(sa.select(StudyPlan.external_key, StudyPlan.status))
+        return {k: s.value for k, s in rows.tuples()}
+
+
+async def test_copies_loaded_earlier_are_archived_and_come_back_when_they_differ(ref, client_for):
+    first, second = _copies()
+    await _load_apart(first, second)
+    provost = client_for(ref["users"]["provost"])
+    data = {"plans": [first, second]}
+    dry = (await provost.post("/study-plans/import?dry_run=true", json=data)).json()
+    assert dry["archived_copies"] == ["6B06106 2024"] and dry["created"] == 0
+    assert await _statuses() == {"platonus:1": "active", "platonus:2": "active"}
+    done = (await provost.post("/study-plans/import", json=data)).json()
+    assert done["archived_copies"] == ["6B06106 2024"] and done["updated"] == 1  # it took the copy's codes
+    assert await _statuses() == {"platonus:1": "active", "platonus:2": "archived"}
+    again = (await provost.post("/study-plans/import", json=data)).json()
+    assert (again["archived_copies"], again["updated"], again["unchanged"]) == ([], 0, 1)
+
+    second["courses"].append(_course("ER 3233", "Energy law"))
+    assert (await provost.post("/study-plans/import", json=data)).json()["updated"] >= 1
+    assert await _statuses() == {"platonus:1": "active", "platonus:2": "active"}
+
+
+async def test_the_copy_a_person_corrected_is_the_one_kept(ref, client_for):
+    first, second = _copies()
+    await _load_apart(first, second)
+    provost = client_for(ref["users"]["provost"])
+    async with pg.session_scope() as session:
+        corrected = await session.scalar(
+            sa.select(StudyPlan.id).where(StudyPlan.external_key == "platonus:2")
+        )
+    await provost.patch(f"/study-plans/{corrected}", json={"note": "checked"})
+    report = (await provost.post("/study-plans/import", json={"plans": [first, second]})).json()
+    assert report["archived_copies"] == ["6B06106 2024"] and report["skipped_edited"] == ["6B06106 2024"]
+    assert await _statuses() == {"platonus:1": "archived", "platonus:2": "active"}
+
+
+async def test_a_second_active_plan_of_a_year_needs_a_variant(ref, client_for):
+    provost = client_for(ref["users"]["provost"])
+    body = {
+        "program_code": "6B06106",
+        "intake_year": 2025,
+        "status": "active",
+        "courses": [_course("A 1", "A")],
+    }
+
+    async def add(**extra):
+        return await provost.post("/study-plans", json={**body, **extra})
+
+    first = (await add()).json()
+    assert (await add()).status_code == 409
+    assert (await add(intake_year=2026)).status_code == 201
+    exchange = await add(variant="Exchange")
+    assert exchange.status_code == 201
+    assert (await add(variant=" exchange ")).status_code == 409
+    url = f"/study-plans/{exchange.json()['id']}"
+    assert (await provost.patch(url, json={"variant": None})).status_code == 409
+    assert (await provost.get(url)).json()["variant"] == "Exchange"
+    assert (await provost.patch(url, json={"variant": "Exchange", "note": "x"})).status_code == 200
+
+    draft = await add(status="draft")  # a proposal may stand beside the plan it is to replace
+    assert draft.status_code == 201
+    activate = f"/study-plans/{draft.json()['id']}/activate"
+    assert (await provost.post(activate)).status_code == 409
+    assert (await provost.post(f"/study-plans/{first['id']}/archive")).status_code == 200
+    assert (await provost.post(activate)).status_code == 409  # "Exchange" is still there
+    assert (await provost.post(f"{url}/archive")).status_code == 200
+    assert (await provost.post(activate)).status_code == 200
 
 
 async def test_search_puts_programs_first_and_names_the_course_that_matched(ref, client_for):
