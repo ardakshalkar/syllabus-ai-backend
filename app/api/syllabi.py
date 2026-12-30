@@ -34,7 +34,7 @@ from app.schemas.syllabus import (
     UploadOut,
     VersionOut,
 )
-from app.services import approval, checks, syllabi
+from app.services import approval, checks, syllabi, syllabus_coverage
 from app.services.rubric import load_rubric
 from app.services.sessions import ensure_can_force
 from app.storage import files
@@ -140,6 +140,9 @@ async def set_exclusion(
         syllabus.exclusion_reason = (body.reason or "").strip() or None
     else:
         syllabus.excluded_at = syllabus.excluded_by = syllabus.exclusion_reason = None
+    # Its course may have other files: which of them counts can change with this one gone or back.
+    await session.flush()
+    await syllabus_coverage.resolve(session, syllabus.semester, detail["school_id"])
     session.add(
         ApprovalEvent(
             syllabus_id=syllabus.id,

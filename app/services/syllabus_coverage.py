@@ -4,7 +4,8 @@ A program lists its courses (`program_disciplines`). A syllabus belongs to the p
 (`course_programs`, however the link was found), and it covers a listed course when its names match that course.
 
 When one listed course has several syllabi, the newest file (by its modification time on Drive) stays `active` and the
-others become `pending`: not checked and not counted until the School decides. A decision a person made is never
+others become `pending`: not checked and not counted until the School decides. A file an administrator left out of the
+system takes no part in this. A decision a person made is never
 changed by this code. `active` can also mean the School chose to count several files for the course.
 """
 
@@ -51,6 +52,7 @@ async def _candidates(session: AsyncSession, program_id: uuid.UUID, semester: st
             CourseProgram.program_id == program_id,
             Syllabus.semester == semester,
             Syllabus.drive_missing_at.is_(None),
+            Syllabus.excluded_at.is_(None),
         )
         .order_by(Course.name)
     )
