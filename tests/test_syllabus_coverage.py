@@ -247,3 +247,35 @@ async def test_every_screen_counts_the_same_syllabi(ref, client_for):
     other = client_for(person)
     picker = next(s for s in (await other.get("/semesters")).json() if s["name"] == SEMESTER)
     assert (picker["syllabi_total"], picker["syllabi_checked"]) == (0, 0)
+
+
+async def test_a_file_left_out_does_not_keep_the_other_one_waiting(ref, client_for):
+    ids = await _setup(ref)
+    admin = client_for(ref["users"]["admin.digital"])
+    async with pg.session_scope() as session:
+        await syllabus_coverage.resolve(session, SEMESTER)
+
+    async def states() -> dict[str, str]:
+        async with pg.session_scope() as session:
+            return {k: (await session.get(Syllabus, ids[k])).inclusion for k in ("civil-old", "civil-new")}
+
+    async def civil_law() -> tuple[str, list[str]]:
+        url = f"/programs/{ids['program']}/syllabus-coverage"
+        view = (await admin.get(url, params={"semester": SEMESTER})).json()
+        course = next(c for c in view["courses"] if c["name"]["en"] == "Civil law")
+        return course["state"], [s["syllabus_id"] for s in course["syllabi"]]
+
+    assert await states() == {"civil-old": "pending", "civil-new": "active"}
+
+    # The newest file is left out: the other one counts at once, and is the only one the course shows.
+    url = f"/syllabi/{ids['civil-new']}/exclusion"
+    assert (await admin.put(url, json={"excluded": True, "reason": "a draft"})).status_code == 200
+    assert (await states())["civil-old"] == "active"
+    assert await civil_law() == ("found", [str(ids["civil-old"])])
+    async with pg.session_scope() as session:
+        assert await syllabus_coverage.resolve(session, SEMESTER) == 0  # reading the folder again keeps it so
+
+    # Put back, it is the newest again and the other one waits.
+    assert (await admin.put(url, json={"excluded": False})).status_code == 200
+    assert await states() == {"civil-old": "pending", "civil-new": "active"}
+    assert (await civil_law())[0] == "multiple"
