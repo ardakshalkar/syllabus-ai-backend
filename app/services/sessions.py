@@ -507,7 +507,12 @@ async def _can_read(
     against ensure_can_manage, so being able to follow a session never implies controlling it."""
     if principal.university_wide or cs.created_by == principal.id:
         return True
-    school_id = await _scope_school(session, cs.scope_type, cs.scope_ref)
+    try:
+        school_id = await _scope_school(session, cs.scope_type, cs.scope_ref)
+    except HTTPException:
+        # The folder, file or program it covered was deleted, and what it checked went with it. Not None, which
+        # would mean the whole university; and one such session must not break the list of all the others.
+        return False
     if principal.has(Role.school_admin) and school_id in principal.school_ids:
         return True
     if principal.has(Role.program_head) and principal.program_ids:
@@ -521,6 +526,17 @@ async def _can_read(
         schools = await _head_school_ids(session, principal) if head_schools is None else head_schools
         return school_id in schools
     return False
+
+
+async def readable(
+    session: AsyncSession, principal: Principal, ids: set[uuid.UUID]
+) -> dict[uuid.UUID, tuple[CheckSession, bool]]:
+    """The sessions of `ids` that still exist, each with whether this person may open it."""
+    if not ids:
+        return {}
+    rows = list(await session.scalars(sa.select(CheckSession).where(CheckSession.id.in_(ids))))
+    head_schools = await _head_school_ids(session, principal)
+    return {cs.id: (cs, await _can_read(session, principal, cs, head_schools)) for cs in rows}
 
 
 async def list_sessions(session: AsyncSession, principal: Principal) -> list[CheckSession]:
