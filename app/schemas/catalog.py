@@ -124,6 +124,13 @@ class ProgramOut(Schema):
         )
 
 
+class ProgramTitles(Schema):
+    """A program's name and what it is called in each language."""
+
+    name: str
+    titles: dict[str, str]  # {"ru": ..., "kk": ..., "en": ...}; a language may be missing
+
+
 class ProgramOutcomeOut(Schema):
     number: int
     text: dict[str, str]  # {"ru": ..., "kk": ..., "en": ...}; a language may be missing
