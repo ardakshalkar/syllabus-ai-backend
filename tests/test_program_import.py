@@ -130,6 +130,12 @@ async def test_program_detail_api(ref, client_for):
     assert listed["6B04103"]["outcome_count"] == 2
     assert listed["6B04103"]["site_url"] == "https://narxoz.edu.kz/program/finance-ba"
 
+    # Every signed-in person can read what the programs are called in each language.
+    titles = (await client_for(ref["users"]["admin.digital"]).get("/programs/titles")).json()
+    assert [t for t in titles if t["name"] == listed["6B04103"]["name"]] == [
+        {"name": listed["6B04103"]["name"], "titles": site_program().titles}
+    ]
+
     got = await client.get(f"/programs/{program_id}")
     assert got.status_code == 200, got.text
     body = got.json()

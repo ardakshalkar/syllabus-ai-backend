@@ -60,6 +60,7 @@ from app.schemas.catalog import (
     ProgramIn,
     ProgramOut,
     ProgramPatch,
+    ProgramTitles,
     ResponsibleOut,
     RubricOut,
     SchoolIn,
@@ -86,6 +87,16 @@ async def programs(_: CurrentUser, session: DbSession, school_id: uuid.UUID | No
     if school_id:
         query = query.where(Program.school_id == school_id)
     return [ProgramOut.of(p) for p in await session.scalars(query)]
+
+
+@router.get("/programs/titles", response_model=list[ProgramTitles])
+async def program_titles(_: CurrentUser, session: DbSession):
+    """The names of the programs in every language, so any screen that has only `name` can show it in the reader's.
+    Columns only: the programs themselves load their outcomes and passports."""
+    rows = await session.execute(
+        sa.select(Program.name, Program.titles).where(Program.code.is_not(None)).order_by(Program.code)
+    )
+    return [ProgramTitles(name=name, titles=titles) for name, titles in rows if titles]
 
 
 @router.get("/programs/{program_id}", response_model=ProgramDetailOut)
