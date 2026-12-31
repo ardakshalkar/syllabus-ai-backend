@@ -341,6 +341,10 @@ class NotificationOut(Schema):
     payload: dict
     read_at: datetime | None
     created_at: datetime
+    available: bool = Field(
+        True,
+        description="false: the syllabus or AI check it is about was deleted, so there is nothing to open",
+    )
 
 
 class CheckModeOption(Schema):
