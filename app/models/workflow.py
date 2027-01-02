@@ -46,6 +46,9 @@ class CheckSession(UUIDPk, CreatedAt, Base):
     # file can be reused (services.checks.reusable_run).
     force: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
     estimated_cost_usd: Mapped[float | None] = mapped_column(sa.Numeric(10, 2, asdecimal=False))
+    # Ids of the syllabi a scheduled check may take, when the person agreed only to the files counted so far
+    # (only_counted): by the time it starts the rest are counted too. None: everything in the scope.
+    agreed_syllabi: Mapped[list[str] | None] = mapped_column(sa.JSON(none_as_null=True))
     # How the AI checks this session's syllabi (services.check_mode), fixed when the session is created so it
     # runs the way its estimate was priced. None: created before the setting existed, i.e. "standard".
     check_mode: Mapped[str | None] = mapped_column(sa.String(40))

@@ -105,6 +105,11 @@ async def create(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Select at least one check")
     if scheduled_at and scheduled_at.tzinfo is None:
         scheduled_at = scheduled_at.replace(tzinfo=UTC)
+    if scheduled_at and scheduled_at <= _now():
+        # Starting at once would spend money at a moment nobody chose.
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "The start time has already passed. Choose a later one"
+        )
     mode = await check_mode.current(session)
     cs = CheckSession(
         name=name.strip(),
@@ -126,7 +131,14 @@ async def create(
     )
     session.add(cs)
     await session.flush()
-    if scheduled_at and scheduled_at > _now():
+    if scheduled_at:
+        if only_counted:
+            from app.services import cost_estimate
+
+            pairs = await _resolve_versions(session, cs)
+            left_out = await cost_estimate.uncounted([v for _, v in pairs])
+            cs.agreed_syllabi = [str(s) for s, v in pairs if v not in left_out]
+            await session.flush()
         return cs, []
     return cs, await start(session, cs, counted_only=only_counted, require_counted=True)
 
@@ -205,8 +217,12 @@ async def start(
 ) -> list[uuid.UUID]:
     """Create the session's runs. Started by a person (require_counted), it takes only files whose cost was
     counted before (services.cost_estimate): with `counted_only` the rest are left out, otherwise it is refused.
-    A scheduled session, started by celery beat, takes everything."""
+    A scheduled session, started by celery beat, takes everything, or only the syllabi agreed to when it was
+    scheduled (`agreed_syllabi`)."""
     pairs = await _resolve_versions(session, cs)
+    if cs.agreed_syllabi is not None:
+        agreed = set(cs.agreed_syllabi)
+        pairs = [p for p in pairs if str(p[0]) in agreed]
     if require_counted and pairs:
         from app.services import cost_estimate
 

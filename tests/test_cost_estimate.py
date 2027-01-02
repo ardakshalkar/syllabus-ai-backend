@@ -220,3 +220,53 @@ async def test_a_check_takes_only_counted_files(ref, client_for, tmp_path):
     started = await admin.post("/sessions", json={**body, "name": "Counted", "only_counted": True})
     assert started.status_code == 201, started.text
     assert started.json()["progress"]["total"] == 0  # the uncounted scan was left out
+
+
+async def test_a_scheduled_check_takes_only_the_files_agreed_to(ref, client_for, tmp_path):
+    """Files not counted when the check was scheduled are counted by the time it starts: still left out."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.db import pg
+    from app.models import CheckSession
+    from app.services.sessions import start_due_sessions
+
+    admin = client_for(ref["users"]["admin.digital"])
+    body = {"scope_type": "school", "scope_ref": str(ref["schools"]["digital"].id), "semester": "Fall 2026"}
+
+    async def add_scan(user: str, course: str, pages: int) -> str:
+        author = client_for(ref["users"][user])
+        syllabus = await create_syllabus(author, ref["courses"][course].id)
+        content = _scanned_pdf(tmp_path, pages=pages).read_bytes()
+        r = await author.post(
+            f"/syllabi/{syllabus['id']}/versions", files={"file": ("scan.pdf", content, PDF)}
+        )
+        assert r.status_code == 201, r.text
+        return syllabus["id"]
+
+    agreed = await add_scan("lee", "ml", 2)
+    await admin.post("/sessions/estimate", json=body)  # counts the first file
+    await add_scan("shalkar", "ai", 3)
+    when = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    r = await admin.post(
+        "/sessions", json={**body, "name": "Night", "scheduled_at": when, "only_counted": True}
+    )
+    assert r.status_code == 201 and r.json()["status"] == "Scheduled", r.text
+    assert (await admin.post("/sessions/estimate", json=body)).json()["files"] == 2  # now both are counted
+
+    async with pg.session_scope() as session:
+        cs = await session.get(CheckSession, r.json()["id"])
+        cs.scheduled_at = datetime.now(UTC) - timedelta(minutes=1)
+    assert await start_due_sessions() == 1
+    items = (await admin.get(f"/sessions/{r.json()['id']}/items")).json()
+    assert [i["syllabus_id"] for i in items] == [agreed]
+
+
+async def test_a_check_is_not_scheduled_in_the_past(ref, client_for):
+    from datetime import UTC, datetime, timedelta
+
+    admin = client_for(ref["users"]["admin.digital"])
+    when = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    body = {"scope_type": "school", "scope_ref": str(ref["schools"]["digital"].id), "semester": "Fall 2026"}
+    r = await admin.post("/sessions", json={**body, "name": "Late", "scheduled_at": when})
+    assert r.status_code == 422, r.text
+    assert (await admin.get("/sessions")).json() == []
